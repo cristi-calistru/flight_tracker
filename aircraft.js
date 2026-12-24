@@ -135,6 +135,36 @@ export function routeProgress(route, plane, distance) {
   return routeMetrics(route, plane, distance)?.progress ?? null;
 }
 
+// Callsign assignments can outlive a schedule. Reject implausible legs even
+// when the heading alone happens to point towards the advertised destination.
+export function plausibleRoute(route, plane, distance) {
+  const callsign = plane.flight?.trim().toUpperCase();
+  if (!callsign || (route?.callsign_icao || route?.callsign) !== callsign) return false;
+  const airline = route.airline?.icao;
+  if (airline && !callsign.startsWith(airline)) return false;
+  const { origin, destination } = route;
+  const metrics = routeMetrics(route, plane, distance);
+  if (!metrics || ![origin, destination].every(a => (a.icao_code || a.iata_code) &&
+      Math.abs(a.latitude) <= 90 && Math.abs(a.longitude) <= 180)) return false;
+  const direct = distance([origin.latitude, origin.longitude], [destination.latitude, destination.longitude]) / 1000;
+  const from = metrics.fromOrigin / 1000, to = metrics.toDestination / 1000;
+  if (from + to - direct > Math.max(65, direct * .12)) return false;
+  if (plane.alt_baro === 'ground') return Math.min(from, to) < 12;
+  // Low approaches and departures should be close to the respective field.
+  if (Number.isFinite(plane.alt_baro) && plane.alt_baro < 5000) {
+    if (plane.baro_rate < -250 && to > 100) return false;
+    if (plane.baro_rate > 250 && from > 100) return false;
+  }
+  if (Math.min(from, to) <= 45) return true; // terminal turns
+  if (!Number.isFinite(plane.track)) return false;
+  const rad = Math.PI / 180;
+  const dLon = (destination.longitude - plane.lon) * rad;
+  const lat = destination.latitude * rad, here = plane.lat * rad;
+  const bearing = Math.atan2(Math.sin(dLon) * Math.cos(lat),
+    Math.cos(here) * Math.sin(lat) - Math.sin(here) * Math.cos(lat) * Math.cos(dLon)) / rad;
+  return Math.abs((bearing - plane.track + 900) % 360 - 180) <= 65;
+}
+
 export function routeMetrics(route, plane, distance) {
   const origin = [route.origin?.latitude, route.origin?.longitude];
   const destination = [route.destination?.latitude, route.destination?.longitude];

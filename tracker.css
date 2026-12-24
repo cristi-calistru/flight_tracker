@@ -35,7 +35,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .map-clock { position: absolute; z-index: 500; top: 10px; left: 10px; display: grid; align-content: center; gap: 3px; line-height: 1.25; box-shadow: 0 3px 12px #0002; }
 .map-clock strong { font-size: 12px; }
 #options-button { display: grid; place-items: center; width: 46px; min-height: 44px; padding: 0; font-size: 26px; line-height: 1; background: var(--panel); }
-#desktop-button { width: 44px; min-height: 44px; padding: 0; font-size: 28px; background: var(--panel); }
 .option-list { display: grid; gap: 8px; margin-top: 12px; }
 .option-list button { min-height: 48px; text-align: left; display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; }
 .option-list button::after { content: "›"; font-size: 22px; color: var(--muted); }
@@ -120,12 +119,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .instrument progress::-webkit-progress-value { background: var(--reading); border-radius: 4px; }
 .instrument progress::-moz-progress-bar { background: var(--reading); border-radius: 4px; }
 #vertical-rate:not(:empty) { display: block; margin-top: -6px; color: var(--reading); }
-.heading-arrow > span { display: block; color: #b5c8dc; text-align: center; line-height: 14px; }
 .aircraft-media { display: flex; gap: 12px; align-items: start; justify-content: space-between; padding-top: 12px; border-top: 1px solid var(--border); }
 #logo { object-fit: contain; border-radius: 4px; background: white; max-height: 24px; }
 #photo { flex: 1; min-width: 0; margin: 0; }
 #photo { display: grid; gap: 4px; text-decoration: none; color: #c2faf1; }
 #photo img { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1; object-fit: contain; border-radius: 8px; background: #0d1825; }
+#photo[data-example] { position: relative; }
+#photo[data-example]::after { content: attr(data-example); position: absolute; bottom: 0; left: 0; background: #0d1825dd; color: white; font-size: 11px; padding: 1px 5px; border-radius: 4px; }
 #photo-status:empty { display: none; }
 :root[data-appearance="light"] #detail { --card-muted: #53687c; background: var(--panel); color: var(--text); }
 :root[data-appearance="light"] .route, :root[data-appearance="light"] .instrument { background: var(--input); border-color: var(--border); }
@@ -149,14 +149,21 @@ dialog { width: min(560px, calc(100% - 22px)); max-height: calc(100% - 20px); ov
 #options { width: min(320px, calc(100% - 24px)); }
 dialog::backdrop { background: #03101bb3; }
 #settings::backdrop { background: #03101b26; }
-@media (min-width: 621px) { #settings { width: min(390px, 45vw); margin-inline: auto 12px; } }
+@media (min-width: 621px) { #settings { width: min(420px, calc(100vw - 24px)); margin-inline: auto 12px; } }
 .dialog-heading, #settings label { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .dialog-heading { padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .dialog-heading h2 { margin: 0; font-size: 19px; letter-spacing: -.02em; }
-#settings > div { display: grid; gap: 10px; }
+#settings > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; overflow-wrap: anywhere; }
 #settings > div > label { font-weight: 600; }
-#settings select { max-width: 58%; }
-#settings input[type=range] { width: min(220px, 42vw); min-height: 44px; touch-action: pan-x; accent-color: var(--accent); }
+#settings select { min-width: 0; max-width: 100%; }
+#settings .radius-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; }
+#settings .radius-row input { grid-column: 1 / -1; margin: 0; padding-inline: 0; }
+#receiver-range-note { margin: 0; }
+@media (max-width: 410px) {
+  #settings label:has(select) { align-items: stretch; flex-direction: column; gap: 4px; }
+  #settings .checks { grid-template-columns: minmax(0, 1fr); }
+}
+#settings input[type=range] { width: 100%; min-width: 0; min-height: 44px; touch-action: pan-x; accent-color: var(--accent); }
 .radius-control { display: inline-flex; align-items: center; gap: 8px; }
 #radius-value { min-width: 3.5em; text-align: right; font-variant-numeric: tabular-nums; }
 .checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; min-width: 0; margin: 0; padding: 8px 10px 10px; border: 1px solid var(--border); border-radius: 8px; }
@@ -191,7 +198,6 @@ dialog::backdrop { background: #03101bb3; }
   #alert { bottom: 66px; }
 }
 
-#settings #latitude, #settings #longitude { width: 140px; }
 .aircraft-marker.is-selected .aircraft-icon { stroke: #071c30; stroke-width: 3; filter: drop-shadow(0 1px 2px #001827aa); }
 #settings .dialog-heading { position: sticky; top: -18px; z-index: 2; margin: -1px -1px 0; padding-top: 6px; background: var(--panel); }
 dialog { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }

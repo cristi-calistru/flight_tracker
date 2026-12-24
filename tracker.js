@@ -1,4 +1,4 @@
-import { nearbyAircraft, alertEvents, focusOrder, routeMetrics, estimateFlightTimes, aircraftFamilies, aircraftLegendModels, aircraftShape, aircraftSymbol, aircraftType, isA380, isMilitary } from './aircraft.js';
+import { nearbyAircraft, alertEvents, focusOrder, plausibleRoute, routeMetrics, estimateFlightTimes, aircraftFamilies, aircraftLegendModels, aircraftShape, aircraftSymbol, aircraftType, isA380, isMilitary } from './aircraft.js';
 import { isSunUp } from './solar.js';
 
 const byId = id => document.getElementById(id);
@@ -33,8 +33,11 @@ let alertUntil = 0;
 let detailsKey = '';
 let detailsVersion = 0;
 const routeAvailability = new Map();
+const recoveredRegistrations = new Map();
 let detailPlane;
 let detailRoute;
+let candidateRoute;
+let nextRouteCheck = 0;
 let weatherVersion = 0;
 let rainLayer;
 let radarFrame;
@@ -66,7 +69,6 @@ L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map
 const radiusLayer = L.layerGroup().addTo(map);
 const paths = L.layerGroup().addTo(map);
 const markers = L.layerGroup().addTo(map);
-const headingLayer = L.layerGroup().addTo(map);
 function keepMapInsideWorld() {
   const size = map.getSize();
   const fillZoom = Math.log2(Math.max(size.x / 256, size.y / 128));
@@ -115,13 +117,30 @@ for (const { family, label, plane } of legendEntries) {
   byId('aircraft-legend-list').append(item);
 }
 
+async function browserPosition() {
+  // Only an already authorised kiosk may use browser positioning. Avoid prompts.
+  try {
+    if (!navigator.geolocation || !navigator.permissions ||
+        !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)) return null;
+    const permission = await navigator.permissions.query({ name: 'geolocation' });
+    if (permission.state !== 'granted') return null;
+    const { coords } = await new Promise((resolve, reject) =>
+      navigator.geolocation.getCurrentPosition(resolve, reject,
+        { enableHighAccuracy: true, timeout: 5000, maximumAge: 60000 }));
+    if (coords.accuracy <= 1000) return { lat: coords.latitude, lon: coords.longitude };
+  } catch { /* Positioning is optional. */ }
+  return null;
+}
+
 async function useAutomaticLocation() {
   try {
-    const found = await api('location');
+    const [reported, device] = await Promise.all([api('location').catch(() => null), browserPosition()]);
+    const found = reported?.source === 'receiver' || !device ? reported :
+      { ...device, name: 'Device location' };
     if (!found || !Number.isFinite(found.lat) || !Number.isFinite(found.lon)) throw new Error('Location lookup unavailable');
-    const next = { name: found.name || 'Detected location', point: [found.lat, found.lon], zone: found.timezone || 'UTC' };
-    const changed = location.point.some((value, index) => Math.abs(value - next.point[index]) > 0.01);
-    location = next;
+    const next = { name: found.name || 'Detected location', point: [found.lat, found.lon], zone: found.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone };
+    const changed = location.point.some((value, index) => value !== next.point[index]);
+    location = lastLocation = next;
     localStorage.setItem('flighttracker.location', JSON.stringify({ lat: found.lat, lon: found.lon, name: next.name, timezone: next.zone }));
     byId('location').textContent = location.name;
     if (changed) { focusAircraft = []; selected = null; showRadius(true); render(); }
@@ -184,10 +203,7 @@ window.addEventListener('wheel', event => {
   if (Math.abs(wheelDelta) < 40) return;
   const direction = -Math.sign(wheelDelta);
   wheelDelta = 0;
-  const { kmPerUnit } = units();
-  const min = piReceiverMode() ? piRadiusMin : 1;
-  const max = piReceiverMode() ? piRadiusMax : 150;
-  const increment = piReceiverMode() ? piRadiusStep : kmPerUnit;
+  const { min, max, increment } = radiusLimits();
   const radius = Math.max(min, Math.min(max, min + (Math.round((settings.radius - min) / increment) + direction) * increment));
   if (radius === settings.radius) return;
   settings.radius = radius;
@@ -325,46 +341,34 @@ window.addEventListener('keydown', event => {
 }, true);
 byId('settings-close').onclick = () => dialog.close();
 const piRadiusMin = 5 * unitSets.imperial.kmPerUnit;
-const piRadiusStep = 0.5 * unitSets.imperial.kmPerUnit;
 let piRadiusMax = piRadiusMin;
 function piReceiverMode() { return deviceControls && !preview; }
-function radiusFields() {
+function radiusLimits() {
   const { kmPerUnit } = units();
-  return [['radius', piReceiverMode() ? piRadiusMin : kmPerUnit,
-    piReceiverMode() ? piRadiusMax : 150 * kmPerUnit, 0.5 * kmPerUnit]];
+  const increment = kmPerUnit / 2;
+  const min = piReceiverMode() ? Math.round(piRadiusMin / increment) * increment : kmPerUnit;
+  const max = piReceiverMode() ? Math.max(min, Math.floor(piRadiusMax / increment + 1e-8) * increment) : 150 * kmPerUnit;
+  return { min, max, increment };
 }
-function fillDistanceFields(values, system) {
-  const { kmPerUnit, distance } = unitSets[system];
-  const convert = km => Number((km / kmPerUnit).toFixed(1));
-  for (const [name, min, max, step] of radiusFields()) {
-    const input = byId(`${name}-input`);
-    input.min = convert(min);
-    input.max = convert(max);
-    input.step = step ? convert(step) : 'any';
-    input.value = convert(Math.min(max, Math.max(min, values[name])));
-    if (name === 'radius') byId('radius-value').value = input.value;
-    byId(`${name}-unit`).textContent = distance;
-  }
-}
-function readRadiusInput() {
+function fillRadius() {
+  const { min, max } = radiusLimits();
+  const { kmPerUnit, distance } = units();
   const input = byId('radius-input');
-  if (input.value === '' || !Number.isFinite(input.valueAsNumber)) return null;
-  const [, min, max, step] = radiusFields()[0];
-  const entered = input.valueAsNumber * units().kmPerUnit;
-  const snapped = step ? min + Math.round((entered - min) / step) * step : entered;
-  return Math.min(max, Math.max(min, snapped));
+  input.min = (min / kmPerUnit).toFixed(1);
+  input.max = (max / kmPerUnit).toFixed(1);
+  input.value = Math.round(settings.radius / kmPerUnit * 2) / 2;
+  byId('radius-value').value = input.valueAsNumber.toFixed(1);
+  byId('radius-unit').textContent = distance;
 }
 byId('units').onchange = () => {
-  const radius = readRadiusInput();
-  if (radius !== null) settings.radius = radius;
   settings.units = byId('units').value;
-  fillDistanceFields(settings, settings.units);
+  fillRadius();
   applySettings({ redraw: true });
 };
 byId('radius-input').oninput = () => {
-  const radius = readRadiusInput();
-  byId('radius-value').value = byId('radius-input').value;
-  if (radius === null || radius === settings.radius) return;
+  const radius = byId('radius-input').valueAsNumber * units().kmPerUnit;
+  byId('radius-value').value = byId('radius-input').valueAsNumber.toFixed(1);
+  if (!Number.isFinite(radius) || radius === settings.radius) return;
   settings.radius = radius;
   applySettings({ radius: true, redraw: true });
 };
@@ -386,15 +390,16 @@ byId('settings-button').onclick = async () => {
   byId('receiver-range-note').hidden = !piReceiverMode();
   if (piReceiverMode()) {
     try {
-      const range = await api('receiver-range');
+      const [lat, lon] = location.point;
+      const range = await api('receiver-range', { lat, lon });
       if (Number.isFinite(range?.maxKm)) {
-        piRadiusMax = Math.max(piRadiusMin, Math.floor(range.maxKm / piRadiusStep) * piRadiusStep);
+        piRadiusMax = Math.max(piRadiusMin, range.maxKm);
       }
     } catch { /* Keep the last range estimate if the receiver is temporarily offline. */ }
-    byId('receiver-range-note').textContent = 'Maximum uses the furthest aircraft received by this Pi in the past 7 days. Radius changes in 2.5 mi steps.';
+    byId('receiver-range-note').textContent = 'Maximum uses the furthest aircraft received by this Pi in the past 7 days. Adjust in half-unit steps.';
   }
   byId('units').value = settings.units;
-  fillDistanceFields(settings, settings.units);
+  fillRadius();
   byId('theme').value = settings.theme;
   byId('appearance').value = settings.appearance;
   byId('show-trails').checked = settings.trails;
@@ -416,25 +421,6 @@ function alertUser(events) {
 const heading = plane => plane.true_heading ?? plane.mag_heading ?? plane.track;
 const title = plane => plane.flight?.trim() || plane.registration || plane.hex.toUpperCase();
 const rounded = (number, unit) => Number.isFinite(number) ? `${Math.round(number).toLocaleString('en-GB')}${unit}` : '';
-
-function drawHeading(plane) {
-  const direction = heading(plane);
-  if (!Number.isFinite(direction) || plane.alt_baro === 'ground') return;
-  const start = L.latLng(plane.lat, plane.lon);
-  const point = map.latLngToContainerPoint(start);
-  const angle = direction * Math.PI / 180;
-  const alongHeading = distance => map.containerPointToLatLng(point.add([Math.sin(angle) * distance, -Math.cos(angle) * distance]));
-  const end = alongHeading(56);
-  L.polyline([alongHeading(21), end], { color: '#b5c8dc', weight: 2, dashArray: '4 5', interactive: false }).addTo(headingLayer);
-  L.marker(end, {
-    interactive: false, keyboard: false,
-    icon: L.divIcon({
-      className: 'heading-arrow',
-      html: `<span style="transform:rotate(${direction}deg)">▲</span>`,
-      iconSize: [14, 14],
-    }),
-  }).addTo(headingLayer);
-}
 
 function drawTrails(planes) {
   const activeSegments = new Set();
@@ -575,8 +561,6 @@ function render(updateAlerts = false) {
   for (const marker of byId('map').querySelectorAll('.aircraft-marker')) {
     marker.classList.toggle('is-selected', marker.dataset.hex === focus?.hex);
   }
-  headingLayer.clearLayers();
-  if (focus) drawHeading(focus);
   updateDetails(focus);
   byId('status').textContent = `${positioned.length} ${preview ? 'simulated' : 'live'} · ${positioned.filter(plane => plane.metres <= radius).length} nearby`;
 }
@@ -662,6 +646,7 @@ byId('detail').addEventListener('pointerup', event => {
 function showPhoto(container, photo, onReady, onError) {
   container.hidden = !photo || Boolean(onReady);
   if (!photo) return;
+  delete container.dataset.example;
   container.classList.toggle('ufo-photo', photo.ufo === true);
   container.href = photo.link;
   const source = photo.license ? `Open original photo and licence details (${photo.license})` : 'Open original photo';
@@ -688,6 +673,16 @@ async function showAircraftPhoto(plane, version, onLivery) {
   const container = byId('photo');
   const status = byId('photo-status');
   const read = (endpoint, args) => api(endpoint, args).catch(() => null);
+  function tryImages(photo, ready, failed) {
+    const candidates = [photo, ...(photo.alternatives || [])];
+    function next() {
+      if (version !== detailsVersion) return;
+      const candidate = candidates.shift();
+      if (candidate) showPhoto(container, candidate, () => ready(candidate), next);
+      else failed();
+    }
+    next();
+  }
   const done = () => {
     if (version !== detailsVersion) return;
     status.textContent = '';
@@ -701,19 +696,31 @@ async function showAircraftPhoto(plane, version, onLivery) {
   const showType = async () => {
     if (version !== detailsVersion) return;
     const type = aircraftType(plane);
-    const photo = type && await read('type-photo', { type, name: plane.description || '', family: aircraftShape(plane) });
+    const photo = await read('type-photo', { type, name: plane.description || '',
+      family: aircraftShape(plane), operator: plane.operator || '' });
     if (version !== detailsVersion) return;
-    if (photo) showPhoto(container, { ...photo, typePhoto: true }, done, noPhoto);
+    if (photo) tryImages(photo, () => {
+      done();
+      container.dataset.example = type && type !== 'ZZZZ' || plane.description ? 'Model example' : 'Type example';
+    }, noPhoto);
     else noPhoto();
   };
-  const photo = plane.registration && await read('photo', { hex: plane.hex, registration: plane.registration, view: 'portrait' });
-  if (version !== detailsVersion) return;
-  if (photo) showPhoto(container, photo, () => {
+  if (!plane.registration || preview) return showType();
+  const args = { hex: plane.hex, registration: plane.registration, view: 'portrait' };
+  async function tryExact(index) {
     if (version !== detailsVersion) return;
-    done();
-    if (/\b(livery|retro|special scheme)\b/i.test(photo.caption || '')) onLivery(photo.caption);
-  }, showType);
-  else showType();
+    const endpoint = ['photo', 'alternate-photo'][index];
+    if (!endpoint) return showType();
+    const photo = await read(endpoint, args);
+    if (version !== detailsVersion) return;
+    if (!photo) return tryExact(index + 1);
+    tryImages(photo, candidate => {
+      if (version !== detailsVersion) return;
+      done();
+      if (/\b(livery|retro|special scheme)\b/i.test(candidate.caption || '')) onLivery(candidate.caption);
+    }, () => tryExact(index + 1));
+  }
+  await tryExact(0);
 }
 
 function showUfoPhoto(version) {
@@ -779,27 +786,17 @@ function showRoute(route) {
     byId(`${side}-city`).textContent = airport?.municipality || airport?.name || '';
     byId(`${side}-city`).title = airport?.name || '';
   }
-  row.title = preview ? 'Simulated route' : 'Origin → destination';
+  row.title = preview ? 'Simulated route' : 'Estimated origin → destination';
 }
 
-function routeMatchesAircraft(route, plane) {
-  const airline = route?.airline?.icao?.toUpperCase();
-  const callsign = plane?.flight?.trim().toUpperCase() || '';
-  if (!route?.origin || !route?.destination || !callsign) return false;
-  if (airline && !callsign.startsWith(airline)) return false;
-  const destination = route.destination;
-  const lat = Number(destination.latitude), lon = Number(destination.longitude);
-  const track = Number(plane.track);
-  if (![lat, lon, track, plane.lat, plane.lon].every(Number.isFinite)) return true;
-  const radians = Math.PI / 180;
-  const dLon = (lon - plane.lon) * radians;
-  const y = Math.sin(dLon) * Math.cos(lat * radians);
-  const x = Math.cos(plane.lat * radians) * Math.sin(lat * radians) -
-    Math.sin(plane.lat * radians) * Math.cos(lat * radians) * Math.cos(dLon);
-  const bearing = (Math.atan2(y, x) / radians + 360) % 360;
-  const difference = Math.abs(((bearing - track + 540) % 360) - 180);
-  const distance = map.distance([plane.lat, plane.lon], [lat, lon]) / 1000;
-  return distance < 45 || difference < 100;
+function refreshRoute() {
+  const valid = candidateRoute && (preview || plausibleRoute(candidateRoute, detailPlane, (a, b) => map.distance(a, b)));
+  const next = valid ? candidateRoute : null;
+  if (next !== detailRoute || byId('route').hidden) {
+    detailRoute = next;
+    showRoute(next);
+  }
+  updateRouteProgress();
 }
 
 function updateRouteProgress() {
@@ -823,12 +820,24 @@ function updateRouteProgress() {
 }
 
 function updateDetails(plane) {
+  if (plane && !preview && !plane.registration && /^[0-9a-f]{6}$/.test(plane.hex)) {
+    const addr = plane.hex;
+    if (!recoveredRegistrations.has(addr)) {
+      recoveredRegistrations.set(addr, '');
+      api('registration', { hex: addr }).then(registration => {
+        if (!registration || !recoveredRegistrations.has(addr)) return;
+        recoveredRegistrations.set(addr, registration);
+        if (detailPlane?.hex === addr) render();
+      }).catch(() => {});
+    }
+    plane = { ...plane, registration: recoveredRegistrations.get(addr) };
+  }
+  const family = plane && aircraftShape(plane);
   detailPlane = plane;
   byId('flight-deck').hidden = !plane;
   byId('detail').hidden = !plane;
   if (plane) {
-    byId('plane-name').textContent = plane.registration || title(plane);
-    const family = aircraftShape(plane);
+    byId('plane-name').textContent = plane.registration || 'N/A';
     byId('aircraft-kind').className = `aircraft-kind aircraft-${family}`;
     byId('aircraft-kind').textContent = aircraftFamilies[family].label;
     byId('distance').textContent = `${displayDistance(plane.metres / 1000)} away`;
@@ -838,22 +847,23 @@ function updateDetails(plane) {
   const callsign = plane?.flight?.trim() || '';
   const key = plane ? `${plane.hex}/${callsign}/${plane.registration}/${plane.model}/${plane.description}/${plane.operator}` : '';
   if (key === detailsKey) {
-    if (detailRoute) updateRouteProgress();
+    if (candidateRoute) refreshRoute();
+    if (callsign && Date.now() >= nextRouteCheck) lookupRoute();
     return;
   }
   detailsKey = key;
   const version = ++detailsVersion;
-  detailRoute = null;
+  candidateRoute = detailRoute = null;
+  nextRouteCheck = Infinity;
   byId('identity').removeAttribute('title');
   byId('route').hidden = true;
-  byId('route-status').textContent = callsign ? 'Looking up route…' : 'Route unavailable';
+  byId('route-status').textContent = callsign ? 'Looking up route…' : '';
   byId('photo-status').textContent = plane ? 'Looking up aircraft photo…' : '';
   const photoImage = byId('photo').querySelector('img');
   photoImage.onload = photoImage.onerror = null;
   byId('photo').hidden = byId('logo').hidden = true;
   syncMedia();
   if (!plane) return;
-  const family = aircraftShape(plane);
   const ufoEasterEgg = shouldUseUfo(plane, family);
   const setIdentity = airline => {
     byId('identity').textContent = [plane.description || plane.model, airline,
@@ -882,44 +892,35 @@ function updateDetails(plane) {
   if (ufoEasterEgg) loadPhoto(true);
   else if (family === 'generic' && plane.departure !== undefined && plane.arrival !== undefined) loadPhoto(false);
   else if (family !== 'generic') loadPhoto(false);
-  if (callsign) api('route', { callsign }).then(route => {
-    if (detailsVersion !== version) return;
-    if (!route || !routeMatchesAircraft(route, plane)) {
-      if (family === 'generic') {
-        routeAvailability.set(plane.hex, 'na');
-        showRoute(null);
-        render();
-        loadPhoto(true);
-      }
-      byId('route-status').textContent = 'Route unavailable';
-      return;
-    }
-    const airportCode = airport => airport?.iata_code || airport?.icao_code;
-    const hasRoute = Boolean(airportCode(route.origin) && airportCode(route.destination));
-    if (family === 'generic') {
-      routeAvailability.set(plane.hex, hasRoute ? 'available' : 'na');
-      showRoute(route);
-      render();
-      loadPhoto(!hasRoute);
-    }
-    airline = route.airline?.name || airline;
-    setIdentity(airline);
-    showRoute(route);
-    detailRoute = route;
+  if (callsign) lookupRoute(loadPhoto);
+  else {
+    showRoute(null);
     updateRouteProgress();
-    if (route.airline?.icao) setLogo(route.airline.icao);
-  }).catch(() => {
-    if (detailsVersion !== version) return;
-    byId('route-status').textContent = 'Route unavailable';
-    if (family === 'generic') loadPhoto(false);
-  });
-  if (!callsign) {
     if (family === 'generic') {
       routeAvailability.set(plane.hex, 'na');
-      showRoute(null);
       render();
       loadPhoto(true);
-    } else loadPhoto(false);
+    }
+  }
+
+  async function lookupRoute(initialPhoto) {
+    const requestVersion = detailsVersion;
+    nextRouteCheck = Date.now() + 180000;
+    const route = await api('route', { callsign }).catch(() => null);
+    if (detailsVersion !== requestVersion) return;
+    candidateRoute = route;
+    refreshRoute();
+    if (!route) nextRouteCheck = Date.now() + 60000;
+    if (family === 'generic') {
+      routeAvailability.set(plane.hex, detailRoute ? 'available' : 'na');
+      render();
+      initialPhoto?.(!detailRoute);
+    }
+    if (initialPhoto && detailRoute?.airline) {
+      airline = detailRoute.airline.name || airline;
+      setIdentity(airline);
+      if (detailRoute.airline.icao) setLogo(detailRoute.airline.icao);
+    }
   }
 }
 
@@ -928,6 +929,12 @@ async function refresh() {
     const data = await api('live');
     if (Math.abs(Date.now() / 1000 - data.now) > 30 || !Array.isArray(data.aircraft)) throw new Error('Stale feed');
     live = data.aircraft;
+    if (recoveredRegistrations.size || routeAvailability.size) {
+      const active = new Set(live.map(p => p.hex));
+      for (const cache of [recoveredRegistrations, routeAvailability]) {
+        for (const addr of cache.keys()) if (!active.has(addr)) cache.delete(addr);
+      }
+    }
     preview = data.preview === true;
     render(true);
   } catch {
@@ -968,7 +975,7 @@ async function showLog() {
       const cells = [
         dateFormat.format(new Date(record.last * 1000)),
         timeFormat.format(new Date(record.last * 1000)),
-        record.registration || '—', '—', '—',
+        record.registration || recoveredRegistrations.get(record.hex) || '—', '—', '—',
       ].map(value => {
         const cell = document.createElement('td');
         cell.textContent = value;
@@ -992,6 +999,7 @@ async function fillLogAirportCodes(rows, page) {
     await Promise.all(entries.slice(index, index + 4).map(async ({ record, row }) => {
       const route = await api('route', { callsign: record.callsign }).catch(() => null);
       if (offset !== page || !row.isConnected) return;
+      if (!preview && !plausibleRoute(route, { ...record, flight: record.callsign }, (a, b) => map.distance(a, b))) return;
       const airportCode = airport => airport?.iata_code || airport?.icao_code || '—';
       row.cells[3].textContent = airportCode(route?.origin);
       row.cells[4].textContent = airportCode(route?.destination);
@@ -1013,5 +1021,6 @@ byId('log-next').onclick = () => { offset += 100; showLog(); };
 applySettings({ fit: true, radius: true, redraw: true, weather: true });
 useAutomaticLocation();
 refresh();
+setInterval(useAutomaticLocation, 15 * 60_000);
 setInterval(showClock, 30_000);
 setInterval(showWeather, 5 * 60_000);

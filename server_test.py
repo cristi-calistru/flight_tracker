@@ -146,8 +146,67 @@ class SightingsTest(unittest.TestCase):
                        "operator": "Example", "lat": 55.87, "lon": -4.25, "seen_pos": 0}
                 server.record_feed(db, [old], 600)
                 server.record_feed(db, planes, 1200)
+                server.record_feed(db, [{**planes[0], "flight": "LATER", "lat": 56.1}], 1500)
                 result = server.flight_log(db, 1000, 55.865, -4.257, 5, 0)
-                self.assertEqual(result, [{"last": 1200, "registration": "N-INSIDE", "callsign": "TEST01"}])
+                self.assertEqual(result, [{"hex": "inside1", "last": 1200, "registration": "N-INSIDE",
+                    "callsign": "TEST01", "lat": 55.87, "lon": -4.25, "track": None, "alt_baro": None, "baro_rate": None}])
+
+    def test_existing_traffic_migrates_without_assigning_a_later_callsign(self):
+        with TemporaryDirectory() as folder, patch.object(server, "STATE", Path(folder)):
+            with closing(server.connect()) as db, db:
+                db.execute("CREATE TABLE traffic(bucket INTEGER, hex TEXT, lat INTEGER, lon INTEGER, PRIMARY KEY(bucket,hex,lat,lon)) WITHOUT ROWID")
+                db.execute("INSERT INTO traffic VALUES (1200, '40097c', 5587, -425)")
+            init()
+            init()
+            with closing(server.connect()) as db, db:
+                db.execute("INSERT INTO aircraft VALUES ('40097c',1200,1500,'G-EUUA','A320','')")
+                self.assertEqual(server.flight_log(db, 1000, 55.87, -4.25, 5)[0]["callsign"], "")
+
+    def test_registration_cleaning_and_recovery(self):
+        self.assertEqual(server.clean_registration("  g\u2011euua\u200b "), "G-EUUA")
+        for bad in ("G-\ufffdXX", "~abc123", "ABC123", "UNKNOWN", "A?B", "G_123"):
+            self.assertFalse(server.clean_registration(bad, "abc123"))
+        plane = {"hex": "40097c", "r": "G-EUUA"}
+        enrich(plane, {"registration": "G-???", "model": "", "operator": "", "description": "", "flags": ""})
+        self.assertEqual(plane["registration"], "G-EUUA")
+        with patch("server.provider", return_value={"response": {"aircraft": {"registration": "G-EUUA", "mode_s": "40097C"}}}), TemporaryDirectory() as folder, patch.object(server, "STATE", Path(folder)):
+            self.assertEqual(server.lookup_registration("40097c"), "G-EUUA")
+            self.assertEqual(server.lookup_registration("abcdef"), "")
+
+    def test_receiver_uses_automatic_position_or_ip(self):
+        with TemporaryDirectory() as folder, patch.object(server, "FEED", Path(folder) / "aircraft.json"), patch("server.detected_location", return_value={"name": "IP"}):
+            receiver = Path(folder) / "receiver.json"
+            for data in ({}, {"lat": 0, "lon": 0}, {"lat": 91, "lon": 4}):
+                receiver.write_text(json.dumps(data))
+                self.assertEqual(server.receiver_location()["name"], "IP")
+            receiver.write_text('{"lat":55.87189,"lon":-4.43211}')
+            self.assertEqual(server.receiver_location()["lat"], 55.87189)
+
+    def test_route_requires_exact_operational_callsign(self):
+        route = {"callsign": "KLM123", "callsign_icao": "KLM123A"}
+        with patch("server.provider", return_value={"response": {"flightroute": route}}):
+            self.assertIsNone(server.flight_route("KLM123"))
+            self.assertEqual(server.flight_route("KLM123A"), route)
+
+    def test_backup_verifies_registration_and_filters_cabins(self):
+        photo = {"image": "https://airport-data.com/images/aircraft/thumbnails/001.jpg",
+                 "link": "https://airport-data.com/aircraft/photo/001", "photographer": "Test"}
+        for tail, desc, wanted in (("G-OTHER", "", False), ("G-EUUA", "seats", False), ("G-EUUA", "side view", True)):
+            meta = {"@type": "ImageObject", "name": f"Aircraft {tail} photo", "description": desc, "thumbnailUrl": photo["image"]}
+            page = '<script type="application/ld+json">' + json.dumps(meta) + '</script>'
+            with patch("server.provider", side_effect=[{"data": [photo]}, page]):
+                self.assertEqual(bool(server.alternate_photo("40097c", "G-EUUA")), wanted)
+
+    def test_commons_exact_requires_whole_registration_and_exterior(self):
+        def picture(title):
+            return {"title": "File:" + title + ".jpg", "imageinfo": [{
+                "width": 1000, "height": 800, "mime": "image/jpeg",
+                "thumburl": "https://thumb.wikimedia.org/photo.jpg",
+                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Aircraft.jpg",
+                "extmetadata": {"Artist": {"value": "Test"}, "LicenseShortName": {"value": "CC0"}}}]}
+        pages = {i: picture(title) for i, title in enumerate(("G-EUUAB side view", "G-EUUA_seats", "G-EUUA in flight"))}
+        with patch("server.provider", return_value={"query": {"pages": pages}}):
+            self.assertEqual(server.commons_photo("G-EUUA")["caption"], "G-EUUA in flight")
 
     def test_receiver_range_uses_only_positions_received_in_the_last_day(self):
         with TemporaryDirectory() as temp, patch.object(server, "STATE", Path(temp)):
@@ -312,11 +371,13 @@ class DeviceControlsTest(unittest.TestCase):
                         request = Request(origin + "/flighttracker/api/device/shutdown", method="POST", headers=headers)
                         with self.assertRaises(HTTPError) as error:
                             urlopen(request)
+                        error.exception.close()
                         self.assertEqual(error.exception.code, 403)
                     with patch.object(server.Handler, "local_device_request", return_value=False):
                         request = Request(origin + "/flighttracker/api/device/shutdown", method="POST", headers={"Origin": origin})
                         with self.assertRaises(HTTPError) as error:
                             urlopen(request)
+                        error.exception.close()
                         self.assertEqual(error.exception.code, 403)
                     action.assert_not_called()
                     for name in ("shutdown", "exit"):

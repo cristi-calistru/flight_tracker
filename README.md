@@ -118,9 +118,17 @@ On a computer with Python 3, run `python -B preview.py` and open [http://127.0.0
 
 Run the tests with `node --test aircraft.test.mjs` and `python3 -B server_test.py`.
 
+## Location, routes and photos
+
+The Pi checks for an existing readsb receiver position, then a browser fix with reported accuracy within 1 km if permission was already granted locally. Otherwise the map uses approximate IP location. No manual position is required. The map, focus radius, sunrise and sunset calculations, and log use the same centre.
+
+Routes are estimates. The tracker checks the operational callsign, airport coordinates, track and approach or departure conditions as aircraft move. Implausible matches are hidden. Older log entries without recorded callsigns at the observed position will have blank airport codes until they age out after 24 hours.
+
+The tracker tries registration photos before showing a labelled example. It can recover missing registrations by querying ADSBdb with the aircraft address. Photo lookups use the registration, aircraft address or model. Image filters use metadata and cannot detect every mislabelled photo.
+
 ## Data sources
 
 - [tar1090-db](https://github.com/wiedehopf/tar1090-db) for the offline aircraft registry and [OpenFlights](https://openflights.org/data) (ODbL) for callsign-prefix operator names.
 - [ADSBdb](https://www.adsbdb.com/) for callsign route lookups by David Taylor and Jim Mason. Coverage varies. [Operator logos](https://github.com/Jxck-S/airline-logos) are the marks of their owners.
-- [Planespotters.net](https://www.planespotters.net/) and [Wikimedia Commons](https://commons.wikimedia.org/) for photo lookups.
+- [Planespotters.net](https://www.planespotters.net/), [Airport-Data](https://airport-data.com/api/doc/) and [Wikimedia Commons](https://commons.wikimedia.org/) for photo lookups.
 - Esri World Topographic Map for the Standard basemap and RainViewer for precipitation radar.

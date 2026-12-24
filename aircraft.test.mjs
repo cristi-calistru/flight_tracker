@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { nearbyAircraft, alertEvents, routeProgress, routeMetrics, estimateFlightTimes, focusOrder, aircraftFamilies, aircraftLegendModels, aircraftShape, aircraftSymbol, isA380, isMilitary, isTandemRotor } from './aircraft.js';
+import { nearbyAircraft, alertEvents, plausibleRoute, routeProgress, routeMetrics, estimateFlightTimes, focusOrder, aircraftFamilies, aircraftLegendModels, aircraftShape, aircraftSymbol, isA380, isMilitary, isTandemRotor } from './aircraft.js';
 import { isSunUp } from './solar.js';
 
 const planes = [
@@ -101,3 +101,18 @@ assert.ok(aircraftLegendModels.some(({ type, label }) => type === 'H47' && label
 assert.ok(aircraftLegendModels.some(({ type, label }) => type === 'ZZZZ' && label === 'Other aircraft'));
 assert.notEqual(symbol('H47').path, aircraftFamilies.helicopter.path);
 for (const { type } of aircraftLegendModels) assert.ok(aircraftSymbol({ model: type }).path);
+
+// The same callsign can point to a different scheduled leg.
+const kmDistance = ([lat, lon], [lat2, lon2]) => Math.hypot((lat2-lat)*111000, (lon2-lon)*66000);
+const ams = { latitude: 52.31, longitude: 4.76, iata_code: 'AMS' };
+const gla = { latitude: 55.87, longitude: -4.43, iata_code: 'GLA' };
+const dub = { latitude: 53.42, longitude: -6.27, iata_code: 'DUB' };
+const klm = { callsign_icao: 'KLM1477', origin: ams, destination: gla };
+const approach = { flight: 'KLM1477', lat: 55.86, lon: -4.33, track: 190, alt_baro: 2300, baro_rate: -700 };
+assert.ok(plausibleRoute(klm, approach, kmDistance));
+assert.ok(!plausibleRoute({ ...klm, destination: dub }, approach, kmDistance));
+assert.ok(!plausibleRoute({ ...klm, destination: dub }, { ...approach, alt_baro: 30000 }, kmDistance));
+assert.ok(!plausibleRoute(klm, { ...approach, flight: 'KLM1477A' }, kmDistance));
+assert.ok(!plausibleRoute(klm, { ...approach, lat: 54, lon: 0, track: 120, alt_baro: 31000 }, kmDistance));
+assert.ok(!plausibleRoute(null, approach, kmDistance));
+assert.ok(!plausibleRoute({ ...klm, destination: {} }, approach, kmDistance));

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import closing, nullcontext
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +31,7 @@ FEED = Path(os.getenv("FLIGHTTRACKER_FEED", "/run/readsb/aircraft.json"))
 LEAFLET = Path("/usr/share/javascript/leaflet")
 WEEK = 7 * 86400
 HEX = re.compile(r"~?[0-9a-f]{6}")
-TAIL = re.compile(r"[A-Z0-9-]{2,20}")
+TAIL = re.compile(r"[A-Z0-9.-]{2,20}")
 AIRPORT = re.compile(r"[A-Z]{4}")
 CALLSIGN = re.compile(r"[A-Z0-9]{2,10}")
 SNAPSHOT = {"now": 0, "aircraft": []}
@@ -111,7 +112,7 @@ def open_source_link(url):
     parsed = urlsplit(url)
     hosts = {"openstreetmap.org", "www.openstreetmap.org", "esri.com", "www.esri.com",
              "www.rainviewer.com", "rainviewer.com", "commons.wikimedia.org",
-             "www.planespotters.net", "planespotters.net", "en.wikipedia.org"}
+             "www.planespotters.net", "planespotters.net", "airport-data.com", "en.wikipedia.org"}
     if (parsed.scheme != "https" or parsed.hostname not in hosts or parsed.username or
             parsed.password or parsed.port not in (None, 443) or len(url) > 4096):
         raise ValueError("Unsupported source link")
@@ -193,13 +194,16 @@ def init():
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
             );
         """)
-        # Existing cached photos predate stricter cabin/interior filtering.
-        # Remove those references once when the photo policy changes so a bad
-        # image is not kept indefinitely for an aircraft registration.
-        photo_policy = "2"
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(traffic)")}
+        for field, kind in (("callsign", "TEXT"), ("track", "REAL"), ("altitude", "REAL"), ("rate", "REAL")):
+            if field not in columns:
+                db.execute(f"ALTER TABLE traffic ADD COLUMN {field} {kind}")
+        # Discard old photo references once when quality filters change.
+        photo_policy = "3"
         policy = db.execute("SELECT value FROM metadata WHERE key='photo_policy'").fetchone()
         if not policy or policy["value"] != photo_policy:
             db.execute("DELETE FROM photos")
+            db.execute("DELETE FROM photo_attempts")
             db.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('photo_policy', ?)", (photo_policy,))
 
 
@@ -264,7 +268,7 @@ def flight_log(db, since, lat, lon, radius, offset=0):
             clauses.append("(t.lon >= ? OR t.lon <= ?)")
             values.extend((round(west * 100), round(east * 100)))
     rows = db.execute(f"""
-        SELECT t.hex, t.bucket, t.lat, t.lon, a.registration
+        SELECT t.hex, t.bucket, t.lat, t.lon, t.callsign, t.track, t.altitude, t.rate, a.registration
         FROM traffic t JOIN aircraft a USING(hex)
         WHERE {' AND '.join(clauses)}
         ORDER BY t.bucket DESC
@@ -274,20 +278,15 @@ def flight_log(db, since, lat, lon, radius, offset=0):
         plane_lat, plane_lon = row["lat"] / 100, row["lon"] / 100
         if distance_km(lat, lon, plane_lat, plane_lon) > radius:
             continue
-        flight = flights.get(row["hex"])
-        if flight is None:
-            flight = flights[row["hex"]] = {"hex": row["hex"], "last": row["bucket"],
-                "registration": row["registration"]}
-        else:
-            flight["last"] = max(flight["last"], row["bucket"])
-    result = sorted(flights.values(), key=lambda flight: flight["last"], reverse=True)
-    for flight in result:
-        match = db.execute("SELECT callsign FROM sightings WHERE hex=? AND last>=? ORDER BY last DESC LIMIT 1",
-                           (flight["hex"], int(since))).fetchone()
-        flight["callsign"] = match["callsign"] if match else ""
-    page = result[max(0, int(offset)):max(0, int(offset)) + 100]
-    return [{"last": flight["last"], "registration": flight["registration"], "callsign": flight["callsign"]}
-            for flight in page]
+        # Keep the callsign and flight conditions observed inside the ROI.
+        # Legacy cells lack this evidence, so never infer it from a later visit.
+        key = (row["hex"], row["callsign"] or "")
+        if key not in flights:
+            flights[key] = {"hex": row["hex"], "last": row["bucket"], "registration": clean_registration(row["registration"], row["hex"]),
+                            "callsign": key[1], "lat": plane_lat, "lon": plane_lon,
+                            "track": row["track"], "alt_baro": row["altitude"], "baro_rate": row["rate"]}
+    start = max(0, int(offset))
+    return list(flights.values())[start:start + 100]
 
 
 def receiver_range(db, since, lat, lon):
@@ -297,9 +296,27 @@ def receiver_range(db, since, lat, lon):
                 for row in rows), default=0)
 
 
+def clean_registration(value, addr=""):
+    if not isinstance(value, str):
+        return ""
+    value = unicodedata.normalize("NFKC", value).strip()
+    value = "".join("-" if unicodedata.category(c) == "Pd" else c
+                    for c in value if unicodedata.category(c) != "Cf")
+    if not value.isascii():
+        return ""
+    value = value.upper()
+    if value in {"UNKNOWN", "NONE", "NULL", "UNREG", "N-A", "NA", "ZZZZ", addr.upper().lstrip("~")}:
+        return ""
+    return value if re.fullmatch(r"(?=.{2,20}$)[A-Z0-9]+(?:[.-][A-Z0-9]+)*", value) else ""
+
+
 def enrich(plane, record, airline=None):
     for key, fallback in (("registration", "r"), ("model", "t"), ("description", "desc"), ("operator", "ownOp")):
         plane[key] = (record[key] if record else None) or plane.get(fallback) or ""
+    addr = plane.get("hex", "")
+    plane["registration"] = clean_registration(plane["registration"], addr) or clean_registration(plane.get("r"), addr)
+    callsign = (plane.get("flight") or "").strip().upper()
+    plane["flight"] = callsign if CALLSIGN.fullmatch(callsign) else ""
     if airline:
         plane["operator"] = airline["name"]
     text = f"{plane['operator']} {plane['description']}".lower()
@@ -335,8 +352,15 @@ def record_feed(db, planes, stamp):
         else:
             db.execute("INSERT INTO sightings(hex, first, last, callsign) VALUES (?, ?, ?, ?)", (addr, stamp, stamp, callsign))
         if position(plane):
-            db.execute("INSERT OR IGNORE INTO traffic VALUES (?, ?, ?, ?)",
-                       (stamp // 300 * 300, addr, round(plane["lat"] * 100), round(plane["lon"] * 100)))
+            db.execute("""
+                INSERT INTO traffic(bucket,hex,lat,lon,callsign,track,altitude,rate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bucket,hex,lat,lon) DO UPDATE SET
+                    callsign=coalesce(nullif(excluded.callsign, ''), traffic.callsign),
+                    track=excluded.track, altitude=excluded.altitude, rate=excluded.rate
+                WHERE traffic.callsign IS NULL OR (excluded.callsign != '' AND excluded.callsign != traffic.callsign)
+            """, (stamp // 300 * 300, addr, round(plane["lat"] * 100), round(plane["lon"] * 100),
+                  callsign, plane.get("track"), plane.get("alt_baro"), plane.get("baro_rate")))
 
 
 def collect():
@@ -355,7 +379,7 @@ def collect():
                 has_airlines = lookup and lookup.execute("SELECT 1 FROM sqlite_master WHERE name='airlines'").fetchone()
                 for p in planes:
                     record = lookup.execute("SELECT * FROM registry WHERE hex=?", (p["hex"],)).fetchone() if lookup else None
-                    operator_code = p.get("flight", "")[:3]
+                    operator_code = (p.get("flight") or "").strip().upper()[:3]
                     airline = lookup.execute("SELECT name FROM airlines WHERE code=?", (operator_code,)).fetchone() if has_airlines else None
                     enrich(p, record, airline)
             SNAPSHOT = {**feed, "aircraft": planes}
@@ -398,6 +422,18 @@ def provider(url, seconds):
     return external(url, int(time.time() // seconds))
 
 
+def receiver_location():
+    # Use a position already published by the local decoder when available.
+    try:
+        data = json.loads(FEED.with_name("receiver.json").read_text(encoding="utf-8"))
+        lat, lon = float(data["lat"]), float(data["lon"])
+        if abs(lat) <= 90 and abs(lon) <= 180 and (lat or lon):
+            return {"lat": lat, "lon": lon, "name": "Receiver", "source": "receiver"}
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
+    return detected_location()
+
+
 def detected_location():
     # Try separate services so one outage or network block cannot prevent the map locating itself.
     for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
@@ -423,13 +459,20 @@ def coordinates(args):
     lat, lon = float(args["lat"]), float(args["lon"])
     if not math.isfinite(lat) or not math.isfinite(lon) or abs(lat) > 90 or abs(lon) > 180:
         raise ValueError("Invalid coordinates")
-    return round(lat, 2), round(lon, 2)
+    return lat, lon
 
 
 def flight_route(callsign):
     # Callsign routes are periodically reused; short cache lifetime limits stale matches.
     data = provider(f"https://api.adsbdb.com/v0/callsign/{callsign}", 180)
-    return data.get("response", {}).get("flightroute") if isinstance(data, dict) and isinstance(data.get("response"), dict) else None
+    response = data.get("response") if isinstance(data, dict) else None
+    route = response.get("flightroute") if isinstance(response, dict) else None
+    if not isinstance(route, dict):
+        return None
+    # readsb supplies the operational callsign, including any letter suffix.
+    if (route.get("callsign_icao") or route.get("callsign")) != callsign:
+        return None
+    return route
 
 
 def aircraft_portrait(*text):
@@ -438,12 +481,12 @@ def aircraft_portrait(*text):
 
 
 def aircraft_airborne(*text):
-    return bool(re.search(r"\b(?:in[- ]flight|airborne|air[- ]to[- ]air|flying|en route|aircraft in flight)\b",
+    return bool(re.search(r"\b(?:in[- ]flight|airborne|air[- ]to[- ]air|flying|en route|final approach|approaching|taking off|take[- ]?off|landing|climbing|departing)\b",
                           " ".join(html.unescape(re.sub(r"<[^>]*>", "", item or "")) for item in text), re.I))
 
 
 def aircraft_interior(*text):
-    return bool(re.search(r"\b(?:cockpit|cabin|interior|inside the (?:plane|aircraft)|from inside the aircraft|view from (?:the )?(?:cabin|window)|window seat|aircraft aisle|plane aisle|passenger aisle|aisle seats?|seats? in (?:the )?(?:cabin|aircraft|plane)|seating|passenger seats?|economy class|business class cabin|seatback|in[- ]flight entertainment|overhead bin|cabin crew|aircraft lavatory|airplane bathroom|wing(?:tip|let)?|sharklet|wing and winglet|jet engine|landing gear|aircraft antenna)\b",
+    return bool(re.search(r"\b(?:cockpits?|cabins?|interiors?|aisles?|seats?|seatbacks?|lavatories|inside the (?:plane|aircraft)|from inside the aircraft|view from (?:the )?(?:cabin|window)|seating|economy class|business class|first class|in[- ]flight entertainment|overhead bin|cabin crew|aircraft lavatory|airplane bathroom|wing(?:tip|let)?|sharklet|wing and winglet|jet engine|landing gear|gear actuation|wheel well|aircraft antenna|engines?|turbofan|close[- ]?up|PW[0-9]{4}[A-Z]*|CFM56)\b",
                           " ".join(html.unescape(re.sub(r"<[^>]*>", "", item or "")) for item in text), re.I))
 
 
@@ -452,25 +495,77 @@ def aircraft_irrelevant_photo(*text):
                           " ".join(html.unescape(re.sub(r"<[^>]*>", "", item or "")) for item in text), re.I))
 
 
+def lookup_registration(addr):
+    if not re.fullmatch("[0-9a-f]{6}", addr):
+        return ""
+    data = provider(f"https://api.adsbdb.com/v0/aircraft/{addr.upper()}", 86400)
+    response = data.get("response") if isinstance(data, dict) else None
+    aircraft = response.get("aircraft") if isinstance(response, dict) else None
+    if isinstance(aircraft, dict) and aircraft.get("mode_s") == addr.upper():
+        registration = clean_registration(aircraft.get("registration"), addr)
+        if registration and (STATE / "sightings.sqlite").is_file():
+            with closing(connect()) as db, db:
+                db.execute("UPDATE aircraft SET registration=? WHERE hex=? AND registration=''", (registration, addr))
+        return registration
+    return ""
+
+
+def alternate_photo(addr, registration):
+    # Airport-Data may ignore the registration parameter. Check the photo's
+    # own metadata before accepting an address which could have been reassigned.
+    if not re.fullmatch("[0-9a-f]{6}", addr) or not clean_registration(registration, addr):
+        return None
+    data = provider(f"https://airport-data.com/api/ac_thumb.json?m={addr.upper()}&r={registration}&n=3", 3600)
+    photos = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(photos, list):
+        return None
+    for photo in photos[:3]:
+        if not isinstance(photo, dict):
+            continue
+        link, image = photo.get("link", ""), photo.get("image", "")
+        if not (re.fullmatch(r"https://airport-data\.com/aircraft/photo/\d+", link)
+                and image.startswith("https://airport-data.com/images/aircraft/thumbnails/")
+                and photo.get("photographer")):
+            continue
+        page = provider(link, 3600)
+        if not isinstance(page, str):
+            continue
+        for raw in re.findall(r'<script type="application/ld\+json">(.*?)</script>', page, re.S):
+            try:
+                meta = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(meta, dict) or meta.get("@type") != "ImageObject":
+                continue
+            title = meta.get("name", "")
+            scene = f"{title} {meta.get('description', '')}"
+            if (re.match(rf"Aircraft {re.escape(registration)}(?: |$)", title, re.I)
+                    and meta.get("thumbnailUrl") == image
+                    and not aircraft_interior(scene) and not aircraft_irrelevant_photo(scene)):
+                return {"link": link, "thumbnail": image, "caption": title, "photographer": photo["photographer"]}
+    return None
+
+
 def photo_lookup(addr, registration, portrait=False):
     with closing(connect()) as db:
         saved = db.execute("SELECT photo FROM photos WHERE hex=? AND registration=?", (addr, registration)).fetchone()
     fallback = None
     if saved:
         cached = json.loads(saved["photo"])
-        if (not aircraft_interior(cached.get("caption")) and not aircraft_irrelevant_photo(cached.get("caption")) and
-                (not portrait or aircraft_portrait(cached.get("caption")))):
-            return cached
         if not aircraft_interior(cached.get("caption")) and not aircraft_irrelevant_photo(cached.get("caption")):
-            fallback = cached
+            return cached
     route = f"reg/{registration}" if registration else f"hex/{addr}"
     data = provider(f"https://api.planespotters.net/pub/photos/{route}", 3600)
     photos = data.get("photos", []) if isinstance(data, dict) else []
     reference = None
-    for photo in photos:
-        thumbnail = (photo.get("thumbnail_large") or photo.get("thumbnail", {})).get("src", "")
+    for photo in photos or []:
+        if not isinstance(photo, dict):
+            continue
+        thumbnail = (photo.get("thumbnail_large") or photo.get("thumbnail") or {}).get("src", "")
         link = photo.get("link", "")
-        caption = photo.get("caption") or photo.get("description") or ""
+        caption = " ".join(filter(None, (photo.get("caption"), photo.get("description"))))
+        if registration and photo.get("registration") and clean_registration(photo["registration"]) != registration:
+            continue
         if aircraft_interior(caption) or aircraft_irrelevant_photo(caption):
             continue
         if (urlsplit(thumbnail).scheme == "https" and urlsplit(thumbnail).hostname in
@@ -489,15 +584,13 @@ def photo_lookup(addr, registration, portrait=False):
     reference = reference or fallback
     if not reference and registration:
         reference = commons_photo(registration, portrait)
-        if not reference and portrait:
-            reference = commons_photo(registration)
     if reference:
         with closing(connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO photos VALUES (?, ?, ?)", (addr, registration, json.dumps(reference)))
     return reference
 
 
-def commons_photo(registration, portrait=False, model_name="", family=""):
+def commons_photo(registration, portrait=False, model_name="", family="", operator=""):
     family_terms = {"light": "light aircraft in flight", "business": "business jet in flight",
                     "regional": "regional airliner in flight", "narrowbody": "narrow body airliner in flight",
                     "widebody": "wide body airliner in flight", "turboprop": "turboprop aircraft in flight",
@@ -508,15 +601,20 @@ def commons_photo(registration, portrait=False, model_name="", family=""):
                     "drone": "unmanned aerial vehicle in flight", "satellite": "satellite",
                     "ground": "airport ground vehicle", "parachute": "parachute in flight",
                     "ultralight": "ultralight aircraft in flight"}
-    if family in family_terms and (not model_name or not re.search(r"\d", model_name)):
+    if family and not model_name:
+        if family not in family_terms:
+            return None
         model_name = family_terms[family]
     # Commons' generator treats OR combined with intitle as a literal query on
     # some endpoints. Search the aircraft name directly; the registration is
     # handled separately by photo_lookup when an exact airframe is available.
-    terms = [model_name.upper() if model_name else registration]
-    search = f'intitle:"{terms[0]}"'
+    term = model_name.upper() if model_name else registration
+    pattern = r"[\s_.-]*".join(map(re.escape, re.split(r"[\s_.-]+", term)))
+    identity_pattern = re.compile(rf"(?<![A-Z0-9]){pattern}(?![A-Z0-9])")
+    search = f'intitle:"{term}"'
     query = urlencode({"action": "query", "generator": "search", "gsrsearch": search,
-                       "gsrnamespace": 6, "gsrlimit": 40 if model_name else 12 if portrait else 2, "prop": "imageinfo",
+                       "gsrnamespace": 6, "gsrlimit": 24 if model_name else 12, "prop": "imageinfo",
+                       "iiextmetadatafilter": "Categories|Artist|ImageDescription|LicenseShortName",
                        "iiprop": "url|mime|size|extmetadata", "iiurlwidth": 900, "format": "json"})
     data = provider(f"https://commons.wikimedia.org/w/api.php?{query}", 3600)
     pages = data.get("query", {}).get("pages", {}) if isinstance(data, dict) else {}
@@ -528,28 +626,23 @@ def commons_photo(registration, portrait=False, model_name="", family=""):
             description = metadata.get("ImageDescription", {}).get("value", "")
             categories = metadata.get("Categories", {}).get("value", "")
             identity = " ".join((title, description, categories)).upper() if model_name else title.upper()
-            compact_identity = re.sub(r"[^A-Z0-9]", "", identity)
-            if not any(re.search(rf"(?<![A-Z0-9]){re.escape(term)}(?![A-Z0-9])", identity)
-                       or re.sub(r"[^A-Z0-9]", "", term) in compact_identity for term in terms):
+            if not identity_pattern.search(identity):
                 continue
-            if model_name and (image.get("mime") != "image/jpeg" or
-                               re.search(r"\b(silhouette|(?:line )?drawing|illustration|rendering|concept art|scale model|toy aircraft|advertisement|advertising|poster|postcard|painting|engraving|lithograph)\b",
-                                         f"{title} {description} {categories}", re.I)):
+            if (image.get("mime") != "image/jpeg" or
+                    re.search(r"\b(silhouette|(?:line )?drawing|illustration|rendering|concept art|scale model|toy aircraft|advertisement|advertising|poster|postcard|painting|engraving|lithograph)\b",
+                              f"{title} {description} {categories}", re.I)):
                 continue
-            scene = f"{title} {description} {categories}"
-            if aircraft_irrelevant_photo(scene):
+            scene = f"{title} {description} {categories}".replace("_", " ")
+            if aircraft_interior(scene) or aircraft_irrelevant_photo(scene):
                 continue
             if model_name:
-                if aircraft_interior(title, description):
-                    continue
                 if re.search(r"\b(parked|taxiing|apron|terminal|hangar|at gate|static display|museum|stored)\b", scene, re.I):
                     continue
-                if re.search(r"\b(airport|aerodrome)\b", scene, re.I) and not aircraft_airborne(title, description):
+                if re.search(r"\b(airport|aerodrome)\b", scene, re.I) and not aircraft_airborne(scene):
                     continue
-            if portrait and not aircraft_portrait(title, description, categories.replace("|", " ")):
-                continue
+            preferred = (portrait or bool(model_name)) and aircraft_portrait(scene)
             width, height = image.get("width", 0), image.get("height", 0)
-            if model_name and (not isinstance(width, (int, float)) or width < 480):
+            if not isinstance(width, (int, float)) or width < 480:
                 continue
             license_name = metadata.get("LicenseShortName", {}).get("value", "")
             artist = html.unescape(re.sub(r"<[^>]*>", "", metadata.get("Artist", {}).get("value", ""))).strip()
@@ -560,8 +653,14 @@ def commons_photo(registration, portrait=False, model_name="", family=""):
                     and urlsplit(link).scheme == "https" and urlsplit(link).hostname == "commons.wikimedia.org"):
                 reference = {"thumbnail": thumbnail, "link": link, "photographer": artist[:140], "license": license_name,
                              "caption": title.removeprefix("File:").rsplit(".", 1)[0]}
-                candidates.append(((aircraft_airborne(title, description), width * height), reference))
-    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+                same_operator = bool(operator and operator.casefold() in scene.casefold())
+                candidates.append(((same_operator, preferred, aircraft_airborne(scene), width * height), reference))
+    if not candidates:
+        return None
+    ranked = [photo for _, photo in sorted(candidates, key=lambda item: item[0], reverse=True)]
+    if len(ranked) > 1:
+        ranked[0]["alternatives"] = ranked[1:3]
+    return ranked[0]
 
 
 # Manually checked side or front views, keyed by aircraft designator.
@@ -572,7 +671,7 @@ TYPE_PHOTOS = {
     "A321": ("d3", "BMI_Airbus_A321.jpg", "David Ingham from Bury, Lancashire, England", "CC BY-SA 2.0"),
     "ASK21": ("69", "044_Glider_Schleicher_ASK_21_in_cloudy_conditions_in_Innsbruck%2C_Austria.jpg", "Marek Ślusarczyk (Tupungato)", "CC BY 3.0"),
     "A337": ("b9", "Airbus_A330-743L_Beluga_XL.jpg", "Samson Ng . D201@EAL", "CC BY-SA 4.0"),
-    "A3ST": ("b9", "Airbus_A330-743L_Beluga_XL.jpg", "Samson Ng . D201@EAL", "CC BY-SA 4.0"),
+
     "B2": ("f0", "Northrop_Grumman_B-2A_Spirit%2C_USA_-_Air_Force_AN2217961.jpg", "Oleg V. Belyakov - AirTeamImages", "CC BY-SA 3.0"),
     "B52": ("f9", "A_Boeing_B-52H_Stratofortress_in_flight_over_the_Persian_Gulf_%28190521-F-XN348-9173%29.jpg", "Senior Airman Keifer Bowes", "Public domain"),
     "H47": ("5b", "CH-47F_Chinook_PEO_AVN_DVIDS591778.jpg", "Mark Marcus", "Public domain"),
@@ -581,13 +680,28 @@ TYPE_PHOTOS = {
 }
 
 
-def type_photo(code, model_name, family=""):
+MODEL_NAMES = {
+    "A3ST": "Airbus A300-600ST", "A319": "Airbus A319", "A320": "Airbus A320", "A321": "Airbus A321",
+    "A20N": "Airbus A320neo", "A21N": "Airbus A321neo", "A388": "Airbus A380",
+    "A359": "Airbus A350-900", "A333": "Airbus A330-300", "B738": "Boeing 737-800",
+    "B38M": "Boeing 737 MAX 8", "B789": "Boeing 787-9", "B77W": "Boeing 777-300ER",
+    "E190": "Embraer 190", "E170": "Embraer 170", "AT76": "ATR 72-600", "C172": "Cessna 172",
+}
+
+
+def type_photo(code, model_name, family="", operator=""):
     key = "ASK21" if code == "GLID" and model_name.casefold() == "schleicher ask 21" else code
-    if not re.fullmatch(r"[A-Z][A-Z0-9]{1,5}", code) or code == "ZZZZ":
+    if code and not re.fullmatch(r"[A-Z0-9]{2,6}", code):
         return None
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .()/-]{2,79}", model_name):
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .()/-]{2,79}", model_name) or
+            model_name.upper() in {"UNKNOWN", "N/A", "UNIDENTIFIED FLYING OBJECT"}):
         model_name = ""
-    photo = commons_photo(code, model_name=model_name, family=family)
+    model_name = MODEL_NAMES.get(code, model_name)
+    if not model_name and code not in {"", "ZZZZ"}:
+        model_name = code
+    if not model_name and not family:
+        return None
+    photo = commons_photo(code, model_name=model_name, family=family, operator=operator)
     if photo:
         return photo
     if key in TYPE_PHOTOS:
@@ -595,12 +709,7 @@ def type_photo(code, model_name, family=""):
         return {"thumbnail": f"https://thumb.wikimedia.org/wikipedia/commons/thumb/{shard[0]}/{shard}/{file}/960px-{file}",
                 "link": f"https://commons.wikimedia.org/wiki/File:{file}",
                 "photographer": photographer, "license": license_name, "caption": file}
-    # When a make/model is known, never silently substitute a family-level
-    # image: that can show the wrong aircraft/operator. Generic images are
-    # reserved for records where the model is genuinely unknown.
-    return commons_photo(code, family=family) if not model_name and family in {"light", "business", "regional", "narrowbody", "widebody",
-        "turboprop", "fighter", "helicopter", "glider", "oversize", "bomber", "airship", "balloon", "drone",
-        "satellite", "ground", "parachute", "ultralight", "generic"} else None
+    return None
 
 
 def collect_photos():
@@ -619,7 +728,7 @@ def collect_photos():
                     db.execute("INSERT OR REPLACE INTO photo_attempts VALUES (?, ?, ?)",
                                (row["hex"], row["registration"], now))
             if row and TAIL.fullmatch(row["registration"]):
-                photo_lookup(row["hex"], row["registration"])
+                photo_lookup(row["hex"], row["registration"], portrait=True)
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f"Photo lookup: {error}", flush=True)
         time.sleep(60)
@@ -722,15 +831,21 @@ class Handler(BaseHTTPRequestHandler):
         if action == "device":
             return {"available": self.local_device_request() and device_controls_available()}
         if action == "location":
-            return detected_location()
+            return receiver_location()
         if action == "receiver-range":
-            location = detected_location()
+            location = args if "lat" in args else receiver_location()
             if not location:
                 return {"maxKm": 0}
+            lat, lon = coordinates(location)
             with closing(connect()) as db:
-                return {"maxKm": receiver_range(db, time.time() - WEEK, location["lat"], location["lon"])}
+                return {"maxKm": receiver_range(db, time.time() - WEEK, lat, lon)}
         if action == "type-photo":
-            return type_photo(args.get("type", ""), args.get("name", ""), args.get("family", ""))
+            return type_photo(args.get("type", ""), args.get("name", ""), args.get("family", ""),
+                              args.get("operator", "")[:80])
+        if action == "registration":
+            return lookup_registration(args["hex"])
+        if action == "alternate-photo":
+            return alternate_photo(args["hex"], clean_registration(args.get("registration")))
         if action == "live":
             return SNAPSHOT
         if action == "route":
