@@ -116,3 +116,12 @@ assert.ok(!plausibleRoute(klm, { ...approach, flight: 'KLM1477A' }, kmDistance))
 assert.ok(!plausibleRoute(klm, { ...approach, lat: 54, lon: 0, track: 120, alt_baro: 31000 }, kmDistance));
 assert.ok(!plausibleRoute(null, approach, kmDistance));
 assert.ok(!plausibleRoute({ ...klm, destination: {} }, approach, kmDistance));
+
+const cruise = { flight: 'KLM1477', lat: 54, lon: 0, alt_baro: 31000 };
+assert.ok(plausibleRoute(klm, cruise, kmDistance)); // no track available
+assert.ok(plausibleRoute(klm, { ...cruise, track: null }, kmDistance));
+assert.ok(!plausibleRoute({ ...klm, destination: dub }, { ...cruise, lat: 56 }, kmDistance));
+assert.ok(plausibleRoute(klm, { ...approach, baro_rate: 900 }, kmDistance)); // go-around
+assert.ok(plausibleRoute(klm, { ...approach, lat: 56.15, lon: -4.8 }, kmDistance)); // terminal turn
+assert.ok(!plausibleRoute(klm, { ...cruise, alt_baro: 'ground' }, kmDistance));
+assert.ok(!plausibleRoute(klm, { ...cruise, alt_baro: 2500, baro_rate: -700 }, kmDistance));

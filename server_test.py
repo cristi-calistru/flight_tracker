@@ -188,6 +188,22 @@ class SightingsTest(unittest.TestCase):
             self.assertIsNone(server.flight_route("KLM123"))
             self.assertEqual(server.flight_route("KLM123A"), route)
 
+    def test_standing_route_checks_callsign_and_rejects_ambiguous_legs(self):
+        ams = {"icao": "EHAM", "iata": "AMS", "lat": 52.31, "lon": 4.76}
+        gla = {"icao": "EGPF", "iata": "GLA", "lat": 55.87, "lon": -4.43}
+        result = {"callsign": "KLM1477", "airport_codes": "EHAM-EGPF", "_airports": [ams, gla]}
+        with patch("server.provider", return_value=result) as provider:
+            route = server.Handler.api(None, "route", {"callsign": " klm1477 ", "source": "vrs"})
+            provider.assert_called_once_with("https://vrs-standing-data.adsb.lol/routes/KL/KLM1477.json", 900)
+            self.assertEqual(route["origin"]["iata_code"], "AMS")
+            self.assertEqual(route["destination"]["iata_code"], "GLA")
+            self.assertEqual(route["destination"]["latitude"], 55.87)
+            self.assertIsNone(server.standing_route("KLM1477A"))
+        for bad in (None, {}, {**result, "_airports": [ams, gla, ams]},
+                    {**result, "airport_codes": "EHAM-EIDW"}, {**result, "_airports": [None, gla]}):
+            with patch("server.provider", return_value=bad):
+                self.assertIsNone(server.standing_route("KLM1477"))
+
     def test_backup_verifies_registration_and_filters_cabins(self):
         photo = {"image": "https://airport-data.com/images/aircraft/thumbnails/001.jpg",
                  "link": "https://airport-data.com/aircraft/photo/001", "photographer": "Test"}

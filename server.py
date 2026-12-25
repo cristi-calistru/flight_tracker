@@ -475,6 +475,31 @@ def flight_route(callsign):
     return route
 
 
+def standing_route(callsign):
+    """Return only a single unambiguous leg for the exact operational callsign."""
+    if not CALLSIGN.fullmatch(callsign):
+        return None
+    url = f"https://vrs-standing-data.adsb.lol/routes/{callsign[:2]}/{callsign}.json"
+    data = provider(url, 900)
+    if not isinstance(data, dict) or data.get("callsign") != callsign:
+        return None
+    stops = data.get("_airports")
+    if not isinstance(stops, list) or len(stops) != 2:
+        return None
+    route = {"callsign_icao": callsign}
+    for side, airport in zip(("origin", "destination"), stops):
+        if not isinstance(airport, dict) or not AIRPORT.fullmatch(str(airport.get("icao") or "")):
+            return None
+        iata = airport.get("iata")
+        route[side] = {"icao_code": airport["icao"],
+                       "iata_code": iata if isinstance(iata, str) and re.fullmatch("[A-Z]{3}", iata) else None,
+                       "latitude": airport.get("lat"), "longitude": airport.get("lon"),
+                       "municipality": airport.get("location"), "name": airport.get("name")}
+    if data.get("airport_codes") != f"{stops[0]['icao']}-{stops[1]['icao']}":
+        return None
+    return route
+
+
 def aircraft_portrait(*text):
     return bool(re.search(r"\b(?:side[- ](?:on|views?|profiles?)|front[- ](?:on|views?)|head[- ]on|profile views?)\b",
                           " ".join(html.unescape(re.sub(r"<[^>]*>", "", item or "")) for item in text), re.I))
@@ -849,7 +874,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == "live":
             return SNAPSHOT
         if action == "route":
-            return flight_route(args["callsign"]) if CALLSIGN.fullmatch(args["callsign"]) else None
+            callsign = args.get("callsign", "").strip().upper()
+            if not CALLSIGN.fullmatch(callsign):
+                return None
+            return standing_route(callsign) if args.get("source") == "vrs" else flight_route(callsign)
         if action == "photo":
             addr, reg = args["hex"], args.get("registration", "")
             portrait = args.get("view") == "portrait"

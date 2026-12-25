@@ -122,7 +122,7 @@ Run the tests with `node --test aircraft.test.mjs` and `python3 -B server_test.p
 
 The Pi checks for an existing readsb receiver position, then a browser fix with reported accuracy within 1 km if permission was already granted locally. Otherwise the map uses approximate IP location. No manual position is required. The map, focus radius, sunrise and sunset calculations, and log use the same centre.
 
-Routes are estimates. The tracker checks the operational callsign, airport coordinates, track and approach or departure conditions as aircraft move. Implausible matches are hidden. Older log entries without recorded callsigns at the observed position will have blank airport codes until they age out after 24 hours.
+Routes are estimates. When the primary lookup fails or conflicts with observations, the app checks [VRS standing data](https://github.com/adsblol/vrs-standing-data) using just the callsign. Multi-stop results from that source are skipped. The tracker checks the operational callsign, airport coordinates, track and approach or departure conditions as aircraft move. Implausible matches are hidden. Older log entries without recorded callsigns at the observed position will have blank airport codes until they age out after 24 hours.
 
 The tracker tries registration photos before showing a labelled example. It can recover missing registrations by querying ADSBdb with the aircraft address. Photo lookups use the registration, aircraft address or model. Image filters use metadata and cannot detect every mislabelled photo.
 

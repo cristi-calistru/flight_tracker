@@ -36,7 +36,7 @@ const routeAvailability = new Map();
 const recoveredRegistrations = new Map();
 let detailPlane;
 let detailRoute;
-let candidateRoute;
+let routeCandidates = [];
 let nextRouteCheck = 0;
 let weatherVersion = 0;
 let rainLayer;
@@ -789,9 +789,22 @@ function showRoute(route) {
   row.title = preview ? 'Simulated route' : 'Estimated origin → destination';
 }
 
+function matchingRoute(candidates, plane) {
+  return candidates.find(route => preview || plausibleRoute(route, plane, (a, b) => map.distance(a, b))) ?? null;
+}
+
+async function findRoutes(callsign, plane) {
+  const primary = await api('route', { callsign }).catch(() => null);
+  const candidates = primary ? [primary] : [];
+  if (!preview && !matchingRoute(candidates, plane)) {
+    const backup = await api('route', { callsign, source: 'vrs' }).catch(() => null);
+    if (backup) candidates.push(backup);
+  }
+  return candidates;
+}
+
 function refreshRoute() {
-  const valid = candidateRoute && (preview || plausibleRoute(candidateRoute, detailPlane, (a, b) => map.distance(a, b)));
-  const next = valid ? candidateRoute : null;
+  const next = matchingRoute(routeCandidates, detailPlane);
   if (next !== detailRoute || byId('route').hidden) {
     detailRoute = next;
     showRoute(next);
@@ -847,13 +860,18 @@ function updateDetails(plane) {
   const callsign = plane?.flight?.trim() || '';
   const key = plane ? `${plane.hex}/${callsign}/${plane.registration}/${plane.model}/${plane.description}/${plane.operator}` : '';
   if (key === detailsKey) {
-    if (candidateRoute) refreshRoute();
+    if (routeCandidates.length) {
+      const previouslyVisible = Boolean(detailRoute);
+      refreshRoute();
+      if (previouslyVisible && !detailRoute) nextRouteCheck = 0;
+    }
     if (callsign && Date.now() >= nextRouteCheck) lookupRoute();
     return;
   }
   detailsKey = key;
   const version = ++detailsVersion;
-  candidateRoute = detailRoute = null;
+  routeCandidates = [];
+  detailRoute = null;
   nextRouteCheck = Infinity;
   byId('identity').removeAttribute('title');
   byId('route').hidden = true;
@@ -906,11 +924,11 @@ function updateDetails(plane) {
   async function lookupRoute(initialPhoto) {
     const requestVersion = detailsVersion;
     nextRouteCheck = Date.now() + 180000;
-    const route = await api('route', { callsign }).catch(() => null);
+    const candidates = await findRoutes(callsign, plane);
     if (detailsVersion !== requestVersion) return;
-    candidateRoute = route;
+    routeCandidates = candidates;
     refreshRoute();
-    if (!route) nextRouteCheck = Date.now() + 60000;
+    if (!detailRoute) nextRouteCheck = Date.now() + 60000;
     if (family === 'generic') {
       routeAvailability.set(plane.hex, detailRoute ? 'available' : 'na');
       render();
@@ -997,9 +1015,9 @@ async function fillLogAirportCodes(rows, page) {
   const entries = rows.filter(({ record }) => record.callsign);
   for (let index = 0; index < entries.length; index += 4) {
     await Promise.all(entries.slice(index, index + 4).map(async ({ record, row }) => {
-      const route = await api('route', { callsign: record.callsign }).catch(() => null);
+      const observed = { ...record, flight: record.callsign };
+      const route = matchingRoute(await findRoutes(record.callsign, observed), observed);
       if (offset !== page || !row.isConnected) return;
-      if (!preview && !plausibleRoute(route, { ...record, flight: record.callsign }, (a, b) => map.distance(a, b))) return;
       const airportCode = airport => airport?.iata_code || airport?.icao_code || '—';
       row.cells[3].textContent = airportCode(route?.origin);
       row.cells[4].textContent = airportCode(route?.destination);

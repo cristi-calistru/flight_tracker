@@ -140,23 +140,30 @@ export function routeProgress(route, plane, distance) {
 export function plausibleRoute(route, plane, distance) {
   const callsign = plane.flight?.trim().toUpperCase();
   if (!callsign || (route?.callsign_icao || route?.callsign) !== callsign) return false;
-  const airline = route.airline?.icao;
-  if (airline && !callsign.startsWith(airline)) return false;
+  // The exact operational callsign is stronger evidence than the operator
+  // field, which can differ for flights operated on another airline's behalf.
   const { origin, destination } = route;
   const metrics = routeMetrics(route, plane, distance);
   if (!metrics || ![origin, destination].every(a => (a.icao_code || a.iata_code) &&
       Math.abs(a.latitude) <= 90 && Math.abs(a.longitude) <= 180)) return false;
   const direct = distance([origin.latitude, origin.longitude], [destination.latitude, destination.longitude]) / 1000;
   const from = metrics.fromOrigin / 1000, to = metrics.toDestination / 1000;
-  if (from + to - direct > Math.max(65, direct * .12)) return false;
-  if (plane.alt_baro === 'ground') return Math.min(from, to) < 12;
-  // Low approaches and departures should be close to the respective field.
-  if (Number.isFinite(plane.alt_baro) && plane.alt_baro < 5000) {
-    if (plane.baro_rate < -250 && to > 100) return false;
-    if (plane.baro_rate > 250 && from > 100) return false;
-  }
-  if (Math.min(from, to) <= 45) return true; // terminal turns
-  if (!Number.isFinite(plane.track)) return false;
+  const nearest = Math.min(from, to);
+  if (plane.alt_baro === 'ground') return nearest < 12;
+
+  // A low aircraft can be vectored away from the runway or go around. Test
+  // terminal proximity before applying cruise geometry and vertical rate.
+  const altitude = plane.alt_baro ?? plane.alt_geom;
+  const rate = plane.baro_rate ?? plane.geom_rate;
+  const low = Number.isFinite(altitude) && altitude < 5000;
+  if (nearest < 12 || (low && nearest <= 45)) return true;
+  const excess = from + to - direct;
+  if (excess > Math.max(65, direct * .12)) return false;
+  if (low && ((rate < -250 && to > 100) || (rate > 250 && from > 100))) return false;
+  if (nearest <= 45) return true;
+  // Missing track is common between updates. Require a tighter position
+  // match when direction is unavailable, and never substitute zero degrees.
+  if (!Number.isFinite(plane.track)) return excess <= Math.max(25, direct * .04);
   const rad = Math.PI / 180;
   const dLon = (destination.longitude - plane.lon) * rad;
   const lat = destination.latitude * rad, here = plane.lat * rad;
