@@ -8,12 +8,18 @@ import subprocess
 import sys
 import time
 
+import backlight
+
 
 def wlopm(socket, *args):
-    return subprocess.run(
+    result = subprocess.run(
         ["wlopm", *args], env={**os.environ, "WAYLAND_DISPLAY": str(socket)},
-        check=True, timeout=5, text=True, stdout=subprocess.PIPE,
-    ).stdout
+        check=True, timeout=5, text=True, capture_output=True,
+    )
+    # Some versions print a compositor rejection but still exit successfully.
+    if "ERROR:" in result.stderr.upper():
+        raise RuntimeError(result.stderr.strip())
+    return result.stdout
 
 
 def find_panel(runtime, target=None):
@@ -100,16 +106,27 @@ def test_panel(runtime):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--setup-backlight", action="store_true",
+                      help="Test the 10-0045 kernel backlight and offer to enable its schedule")
     mode.add_argument("--test", action="store_true", help="Try a five-second off/on cycle")
     mode.add_argument("--wake", action="store_true", help="Turn the DSI panel on now")
     args = parser.parse_args()
     runtime = Path(os.getenv("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     try:
-        if args.test:
+        if args.setup_backlight:
+            backlight.setup()
+        elif backlight.CONFIG.exists():
+            if args.test:
+                backlight.test_panel()
+            else:
+                backlight.apply_schedule(runtime, time.localtime().tm_hour, args.wake)
+        elif args.test:
             test_panel(runtime)
         else:
             apply_schedule(runtime, time.localtime().tm_hour, args.wake)
-    except FileNotFoundError:
-        sys.exit("Install wlopm with sudo apt install wlopm.")
+    except EOFError:
+        sys.exit("Setup cancelled before enabling the timer.")
+    except FileNotFoundError as error:
+        sys.exit("Install wlopm with sudo apt install wlopm." if error.filename == "wlopm" else str(error))
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

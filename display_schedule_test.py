@@ -111,7 +111,14 @@ class DisplayScheduleTest(unittest.TestCase):
 
 class DisplayCommandTest(unittest.TestCase):
     @patch("display_schedule.subprocess.run")
+    def test_compositor_error_is_detected_even_with_zero_exit_status(self, run):
+        run.return_value = subprocess.CompletedProcess(["wlopm"], 0, "", "ERROR: Setting power mode failed")
+        with self.assertRaisesRegex(RuntimeError, "Setting power mode failed"):
+            display.wlopm(Path("/run/user/1000/wayland-0"), "--off", "DSI-1")
+
+    @patch("display_schedule.subprocess.run")
     def test_command_targets_discovered_socket(self, run):
+        run.return_value = subprocess.CompletedProcess(["wlopm"], 0, "", "")
         socket = Path("/run/user/1000/wayland-1")
         display.wlopm(socket, "--on", "DSI-2")
         self.assertEqual(run.call_args.args[0], ["wlopm", "--on", "DSI-2"])

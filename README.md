@@ -104,7 +104,29 @@ The aircraft legend includes size/type symbols, helicopters, gliders, airships, 
 
 ## 6. Optional overnight screen schedule
 
-The DSI touchscreen switches off at 22:00 and comes back on at 06:00 in the Pi's local time. The [Wayland power control tool](https://manpages.debian.org/trixie/wlopm/wlopm.1.en.html) only changes display power. Flight logging, readsb, any Flightradar24 feeder and weekly updates continue independently.
+The optional timer targets 22:00 to 06:00 in the Pi's local time. Flight logging, readsb, the Flightradar24 feeder and weekly updates run independently.
+
+### Pi with a 10-0045 backlight
+
+If `ls /sys/class/backlight` lists `10-0045`, use the [Linux backlight power control](https://docs.kernel.org/6.4/admin-guide/abi-stable.html#symbols-under-sys-class) directly. In Raspberry Pi Connect Remote Shell, run these commands as your normal Pi user. Keep the shell open and watch the screen.
+
+```sh
+systemctl --user start flighttracker-update.service
+cd "$HOME/.local/share/flighttracker/repo"
+python3 display_schedule.py --setup-backlight
+```
+
+Enter your Pi password if sudo prompts. Setup switches the backlight off for five seconds and restores its previous power setting. The brightness value stays unchanged. The Linux driver can report a successful change even when the panel stays lit.
+
+- If the light goes out completely and the picture returns, type `yes`. This installs and enables the timer. If it is already between 22:00 and 06:00, the screen will go dark again.
+- If the light stays on, press Enter to decline. Keep the output for diagnostics. No timer or permission changes are installed.
+- If the picture fails to return, use another Pi Connect Remote Shell to run `echo 0 | sudo tee /sys/class/backlight/10-0045/bl_power`.
+
+After confirmation, setup grants the current user write access to this panel's `bl_power` file. It installs `/etc/udev/rules.d/90-flighttracker-backlight.rules` to reapply that permission on boot. The timer runs as your user. The file `~/.config/flighttracker/backlight` selects the direct control method. No Wayland power commands are used in this mode.
+
+### Other DSI panels using Wayland
+
+Use this alternative only for panels without the 10-0045 interface. [wlopm](https://manpages.debian.org/trixie/wlopm/wlopm.1.en.html) requires compositor support.
 
 From Raspberry Pi Connect Remote Shell, run a five-second test while you can see the screen. Keep the shell open until the picture returns. Check that the time shown by `date` is correct.
 
@@ -129,6 +151,8 @@ systemctl --user enable --now flighttracker-display.timer
 systemctl --user list-timers flighttracker-display.timer
 ```
 
+### Managing either schedule
+
 The timer checks at startup and every minute. After an overnight reboot, the panel may light briefly while the desktop starts. If the screen wakes early it will go off again at the next check. To disable the schedule and wake the screen, run
 
 ```sh
@@ -137,6 +161,15 @@ python3 "$HOME/.local/share/flighttracker/repo/display_schedule.py" --wake
 ```
 
 For diagnostics, run `journalctl --user -u flighttracker-display.service -n 20 --no-pager`.
+
+To remove the direct backlight permission after disabling the timer and waking the screen, run
+
+```sh
+sudo rm -f /etc/udev/rules.d/90-flighttracker-backlight.rules
+sudo udevadm control --reload
+sudo chown root /sys/class/backlight/10-0045/bl_power
+rm -f "$HOME/.config/flighttracker/backlight"
+```
 
 ## Troubleshooting
 
