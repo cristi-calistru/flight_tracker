@@ -46,13 +46,47 @@ class DisplayScheduleTest(unittest.TestCase):
             display.apply_schedule(self.runtime, hour)
             self.wlopm.assert_called_with(self.socket, "--off", self.panel)
 
-    def test_never_takes_over_an_already_sleeping_panel(self):
+    def test_stale_off_report_cannot_skip_night_or_force_wakes_all_day(self):
         self.wlopm.return_value = "DSI-1 off"
         display.apply_schedule(self.runtime, 22)
-        display.apply_schedule(self.runtime, 6)
-        self.wlopm.assert_called_once_with(self.socket)
-        display.apply_schedule(self.runtime, 6, wake=True)
+        self.wlopm.assert_called_with(self.socket, "--off", "DSI-1")
+        display.apply_schedule(self.runtime, 0)
+        self.wlopm.assert_called_with(self.socket)
+        for _ in range(3):
+            display.apply_schedule(self.runtime, 6)
+            self.wlopm.assert_called_with(self.socket, "--on", "DSI-1")
+        self.wlopm.reset_mock()
+        display.apply_schedule(self.runtime, 7)
+        self.wlopm.assert_not_called()
+        display.apply_schedule(self.runtime, 7, wake=True)
         self.wlopm.assert_called_with(self.socket, "--on", "DSI-1")
+
+    def test_prefers_active_panel_and_wakes_same_connector(self):
+        self.wlopm.return_value = "DSI-1 off\nDSI-2 on"
+        display.apply_schedule(self.runtime, 23)
+        self.wlopm.assert_called_with(self.socket, "--off", "DSI-2")
+        self.wlopm.return_value = "DSI-1 on\nDSI-2 off"
+        display.apply_schedule(self.runtime, 6)
+        self.wlopm.assert_called_with(self.socket, "--on", "DSI-2")
+
+    def test_failed_off_is_retried_even_when_status_is_off(self):
+        self.wlopm.side_effect = ["DSI-1 off", subprocess.CalledProcessError(1, "wlopm"),
+                                  "DSI-1 off", ""]
+        with self.assertRaises(subprocess.CalledProcessError):
+            display.apply_schedule(self.runtime, 23)
+        display.apply_schedule(self.runtime, 23)
+        self.wlopm.assert_called_with(self.socket, "--off", "DSI-1")
+
+    @patch("display_schedule.time.monotonic", return_value=10)
+    @patch("builtins.print")
+    @patch("display_schedule.time.sleep")
+    def test_stale_off_report_still_runs_full_test(self, sleep, _print, _clock):
+        self.wlopm.return_value = "DSI-1 off"
+        display.test_panel(self.runtime)
+        actions = [c for c in self.wlopm.call_args_list if len(c.args) > 1]
+        self.assertEqual(actions, [call(self.socket, option, "DSI-1")
+                                   for option in ("--on", "--off", "--on")])
+        self.assertIn(call(5), sleep.call_args_list)
 
     def test_skips_broken_socket_and_ignores_other_outputs(self):
         stale = self.runtime / "wayland-0"
@@ -62,15 +96,16 @@ class DisplayScheduleTest(unittest.TestCase):
             display.apply_schedule(self.runtime, 23)
         self.assertEqual(self.wlopm.call_args_list, [call(stale), call(self.socket)])
 
+    @patch("display_schedule.time.monotonic", return_value=10)
     @patch("builtins.print")
     @patch("display_schedule.time.sleep", side_effect=KeyboardInterrupt)
-    def test_interrupted_test_still_wakes_panel(self, sleep, _print):
+    def test_interrupted_test_still_wakes_panel(self, sleep, _print, _clock):
         with self.assertRaises(KeyboardInterrupt):
             display.test_panel(self.runtime)
         sleep.assert_called_once_with(5)
         self.assertEqual(self.wlopm.call_args_list, [
-            call(self.socket), call(self.socket, "--off", self.panel),
-            call(self.socket, "--on", self.panel),
+            call(self.socket), call(self.socket), call(self.socket, "--off", self.panel),
+            call(self.socket), call(self.socket, "--on", self.panel),
         ])
 
 

@@ -117,6 +117,8 @@ date
 python3 display_schedule.py --test
 ```
 
+If Wayland reports the screen is already off, the test first sends a wake request, then tries the full off/on cycle. The printed modes are software reports. Check the panel itself.
+
 Only enable the timer if the backlight actually goes out and the picture returns. Some panels keep their backlight powered even with the video output off.
 
 ```sh

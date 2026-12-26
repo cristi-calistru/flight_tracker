@@ -16,7 +16,7 @@ def wlopm(socket, *args):
     ).stdout
 
 
-def find_panel(runtime):
+def find_panel(runtime, target=None):
     # A lingering user service or Pi Connect shell can lack WAYLAND_DISPLAY.
     for socket in sorted(runtime.glob("wayland-*")):
         if not socket.is_socket():
@@ -25,42 +25,75 @@ def find_panel(runtime):
             outputs = wlopm(socket)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             continue
+        panels = []
         for line in outputs.splitlines():
             match = re.fullmatch(r"(DSI-[0-9]+)\s+(on|off)", line.strip())
-            if match:
-                return socket, *match.groups()
+            if match and (not target or target == match[1]):
+                panels.append(match.groups())
+        if panels:
+            # A Pi with two DSI connectors can list the unused one first.
+            output, state = max(panels, key=lambda panel: panel[1] == "on")
+            return socket, output, state
     raise RuntimeError("No DSI output found. Check that the Labwc desktop is running and supports wlopm.")
 
 
 def apply_schedule(runtime, hour, wake=False):
-    # Only restore a screen we have requested to turn off. Keep the flag
-    # across app updates and failed wake attempts, until the panel is on.
+    # The reported mode can be stale. Always send the first off and wake
+    # commands, and remember which connector to wake across timer runs.
     pending = runtime / "flighttracker-display-off"
     night = not wake and (hour >= 22 or hour < 6)
     if not night and not wake and not pending.exists():
         return
-    socket, output, state = find_panel(runtime)
+    target, attempts = None, 0
+    if pending.exists():
+        # Older installations used an empty flag file.
+        target, _, count = pending.read_text().partition(" ")
+        attempts = int(count or 0)
+    socket, output, state = find_panel(runtime, target)
     if night:
-        if state == "on":
-            pending.touch(mode=0o600)
+        if state == "on" or not target or attempts:
+            pending.write_text(f"{output} -1")  # Retry if the command fails.
             wlopm(socket, "--off", output)
+            pending.write_text(f"{output} 0")
         return
-    if wake or state == "off":
+
+    # Retry an unconfirmed wake twice, without continually forcing the
+    # screen on all day if the compositor always reports "off".
+    if wake or attempts <= 0 or state == "off":
         wlopm(socket, "--on", output)
-    if wake or state == "on":
+    if wake or state == "on" or attempts >= 2:
         pending.unlink(missing_ok=True)
+    else:
+        pending.write_text(f"{output} {max(0, attempts) + 1}")
+
+
+def report_panel(socket, phase):
+    try:
+        modes = ", ".join(wlopm(socket).splitlines())
+    except (OSError, subprocess.SubprocessError) as error:
+        modes = str(error)
+    print(f"{phase} ({socket.name}): {modes}", flush=True)
 
 
 def test_panel(runtime):
     socket, output, state = find_panel(runtime)
-    if state != "on":
-        raise RuntimeError(f"{output} is already off. Run with --wake first.")
+    print(f"Testing {output}. Wayland initially reports {state}.", flush=True)
+    backlights = [device.name for device in Path("/sys/class/backlight").glob("*")]
+    print("Linux backlight devices:", ", ".join(backlights) or "none", flush=True)
+    report_panel(socket, "Before test")
+    if state == "off":
+        wlopm(socket, "--on", output)
+        time.sleep(1)
     print(f"Switching {output} off for five seconds.", flush=True)
     try:
         wlopm(socket, "--off", output)
-        time.sleep(5)
+        deadline = time.monotonic() + 5
+        report_panel(socket, "After off request")
+        time.sleep(max(0, deadline - time.monotonic()))
     finally:
         wlopm(socket, "--on", output)
+    time.sleep(1)
+    report_panel(socket, "After wake request")
     print("Check that the backlight went out and the picture returned.")
 
 
