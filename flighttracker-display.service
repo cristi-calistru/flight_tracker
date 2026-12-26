@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply the Flight Tracker touchscreen schedule
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/flighttracker/repo/display_schedule.py

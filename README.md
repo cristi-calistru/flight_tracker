@@ -102,6 +102,40 @@ The receiver server reads live aircraft from readsb and records detections indep
 
 The aircraft legend includes size/type symbols, helicopters, gliders, airships, balloons, drones, satellites, ground vehicles, and a standard fallback for other aircraft. ADS-B category codes help classify models absent from the local model list. FlightRadar24 also groups aircraft types by approximate size rather than assigning a unique icon to every model or registration; its published legend includes ground vehicles, hot-air balloons, drones, and satellites.
 
+## 6. Optional overnight screen schedule
+
+The DSI touchscreen switches off at 22:00 and comes back on at 06:00 in the Pi's local time. The [Wayland power control tool](https://manpages.debian.org/trixie/wlopm/wlopm.1.en.html) only changes display power. Flight logging, readsb, any Flightradar24 feeder and weekly updates continue independently.
+
+From Raspberry Pi Connect Remote Shell, run a five-second test while you can see the screen. Keep the shell open until the picture returns. Check that the time shown by `date` is correct.
+
+```sh
+systemctl --user start flighttracker-update.service
+sudo apt update
+sudo apt install -y wlopm
+cd "$HOME/.local/share/flighttracker/repo"
+date
+python3 display_schedule.py --test
+```
+
+Only enable the timer if the backlight actually goes out and the picture returns. Some panels keep their backlight powered even with the video output off.
+
+```sh
+cd "$HOME/.local/share/flighttracker/repo"
+install -m 644 flighttracker-display.service flighttracker-display.timer "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now flighttracker-display.timer
+systemctl --user list-timers flighttracker-display.timer
+```
+
+The timer checks at startup and every minute. After an overnight reboot, the panel may light briefly while the desktop starts. If the screen wakes early it will go off again at the next check. To disable the schedule and wake the screen, run
+
+```sh
+systemctl --user disable --now flighttracker-display.timer
+python3 "$HOME/.local/share/flighttracker/repo/display_schedule.py" --wake
+```
+
+For diagnostics, run `journalctl --user -u flighttracker-display.service -n 20 --no-pager`.
+
 ## Troubleshooting
 
 - **Waiting for receiver:** run `sudo systemctl status readsb --no-pager` and check `/run/readsb/aircraft.json`. App logs: `journalctl --user -u flighttracker.service -f`.
@@ -116,7 +150,7 @@ The log, registry, and other local data stay under `~/.local/share/flighttracker
 
 On a computer with Python 3, run `python -B preview.py` and open [http://127.0.0.1:8766/flighttracker/](http://127.0.0.1:8766/flighttracker/). The preview uses simulated traffic; only the Pi server reads the receiver.
 
-Run the tests with `node --test aircraft.test.mjs` and `python3 -B server_test.py`.
+Run the tests with `node --test aircraft.test.mjs` and `python3 -B -m unittest discover -p '*_test.py'`.
 
 ## Location, routes and photos
 
