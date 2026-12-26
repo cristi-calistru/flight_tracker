@@ -47,7 +47,7 @@ def apply_schedule(runtime, hour, wake=False):
     # The reported mode can be stale. Always send the first off and wake
     # commands, and remember which connector to wake across timer runs.
     pending = runtime / "flighttracker-display-off"
-    night = not wake and (hour >= 22 or hour < 6)
+    night = not wake and backlight.is_night(hour)
     if not night and not wake and not pending.exists():
         return
     target, attempts = None, 0

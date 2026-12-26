@@ -32,8 +32,8 @@ class BacklightTest(unittest.TestCase):
         self.addCleanup(runner.stop)
 
     def test_overnight_restart_and_early_wake_leave_brightness_alone(self):
-        for hour, power in [(21, "0"), (22, "4"), (23, "4"), (0, "4"), (5, "4"), (6, "0")]:
-            if hour == 5:
+        for hour, power in [(21, "0"), (22, "4"), (23, "4"), (0, "4"), (6, "4"), (7, "4"), (8, "0")]:
+            if hour == 7:
                 self.power.write_text("0")
             backlight.apply_schedule(self.root, hour)
             self.assertEqual(backlight.read_power(), power)
@@ -44,13 +44,13 @@ class BacklightTest(unittest.TestCase):
         backlight.apply_schedule(self.root, 2)
         with patch("backlight.set_power", side_effect=PermissionError):
             with self.assertRaises(PermissionError):
-                backlight.apply_schedule(self.root, 6)
-        backlight.apply_schedule(self.root, 7)
+                backlight.apply_schedule(self.root, 8)
+        backlight.apply_schedule(self.root, 9)
         self.assertEqual(backlight.read_power(), "0")
         self.power.write_text("4")
-        backlight.apply_schedule(self.root, 8)
+        backlight.apply_schedule(self.root, 10)
         self.assertEqual(backlight.read_power(), "4")
-        backlight.apply_schedule(self.root, 8, wake=True)
+        backlight.apply_schedule(self.root, 10, wake=True)
         self.assertEqual(backlight.read_power(), "0")
 
     @patch("backlight.time.sleep", side_effect=KeyboardInterrupt)

@@ -14,6 +14,10 @@ RULE = "/etc/udev/rules.d/90-flighttracker-backlight.rules"
 ON, OFF = "0", "4"
 
 
+def is_night(hour):
+    return hour >= 22 or hour < 8
+
+
 def read_power():
     return POWER.read_text().strip()
 
@@ -33,7 +37,7 @@ def apply_schedule(runtime, hour, wake=False):
     if wake:
         set_power(ON)
         pending.unlink(missing_ok=True)
-    elif hour >= 22 or hour < 6:
+    elif is_night(hour):
         if read_power() == ON:
             pending.touch(mode=0o600)
             set_power(OFF)
@@ -72,7 +76,7 @@ def setup():
         raise RuntimeError("Run setup as your normal Pi user. It prompts for sudo when needed.")
     test_panel()
     answer = input("Did the backlight go completely dark AND the picture return? "
-                   "Type yes to enable the 22:00-06:00 schedule: ")
+                   "Type yes to enable the 22:00-08:00 schedule: ")
     if answer.strip().lower() != "yes":
         print("No changes made to the schedule or permissions.")
         return
@@ -98,4 +102,4 @@ def setup():
     CONFIG.write_text(DEVICE.name + "\n")
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", "--now", "flighttracker-display.timer"], check=True)
-    print("Timer enabled for 22:00 to 06:00 local time.")
+    print("Timer enabled for 22:00 to 08:00 local time.")

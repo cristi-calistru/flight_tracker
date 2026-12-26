@@ -29,20 +29,20 @@ class DisplayScheduleTest(unittest.TestCase):
         display.apply_schedule(self.runtime, 22)
         self.wlopm.assert_called_with(self.socket, "--off", self.panel)
         self.wlopm.return_value = "DSI-2 off\n"
-        for hour in (23, 0, 5):
+        for hour in (23, 0, 6, 7):
             display.apply_schedule(self.runtime, hour)
             self.wlopm.assert_called_with(self.socket)
-        for hour in (6, 7):
+        for hour in (8, 9):
             display.apply_schedule(self.runtime, hour)
             self.wlopm.assert_called_with(self.socket, "--on", self.panel)
         self.wlopm.return_value = "DSI-2 on\n"
-        display.apply_schedule(self.runtime, 8)
+        display.apply_schedule(self.runtime, 10)
         self.wlopm.reset_mock()
         display.apply_schedule(self.runtime, 12)
         self.wlopm.assert_not_called()
 
     def test_night_startup_and_panel_waking_early(self):
-        for hour in (1, 3, 5):
+        for hour in (1, 3, 7):
             display.apply_schedule(self.runtime, hour)
             self.wlopm.assert_called_with(self.socket, "--off", self.panel)
 
@@ -53,12 +53,12 @@ class DisplayScheduleTest(unittest.TestCase):
         display.apply_schedule(self.runtime, 0)
         self.wlopm.assert_called_with(self.socket)
         for _ in range(3):
-            display.apply_schedule(self.runtime, 6)
+            display.apply_schedule(self.runtime, 8)
             self.wlopm.assert_called_with(self.socket, "--on", "DSI-1")
         self.wlopm.reset_mock()
-        display.apply_schedule(self.runtime, 7)
+        display.apply_schedule(self.runtime, 9)
         self.wlopm.assert_not_called()
-        display.apply_schedule(self.runtime, 7, wake=True)
+        display.apply_schedule(self.runtime, 9, wake=True)
         self.wlopm.assert_called_with(self.socket, "--on", "DSI-1")
 
     def test_prefers_active_panel_and_wakes_same_connector(self):
@@ -66,7 +66,7 @@ class DisplayScheduleTest(unittest.TestCase):
         display.apply_schedule(self.runtime, 23)
         self.wlopm.assert_called_with(self.socket, "--off", "DSI-2")
         self.wlopm.return_value = "DSI-1 on\nDSI-2 off"
-        display.apply_schedule(self.runtime, 6)
+        display.apply_schedule(self.runtime, 8)
         self.wlopm.assert_called_with(self.socket, "--on", "DSI-2")
 
     def test_failed_off_is_retried_even_when_status_is_off(self):

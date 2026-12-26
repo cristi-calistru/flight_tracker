@@ -104,7 +104,7 @@ The aircraft legend includes size/type symbols, helicopters, gliders, airships, 
 
 ## 6. Optional overnight screen schedule
 
-The optional timer targets 22:00 to 06:00 in the Pi's local time. Flight logging, readsb, the Flightradar24 feeder and weekly updates run independently.
+The optional timer targets 22:00 to 08:00 in the Pi's local time. Flight logging, readsb, the Flightradar24 feeder and weekly updates run independently.
 
 ### Pi with a 10-0045 backlight
 
@@ -118,7 +118,7 @@ python3 display_schedule.py --setup-backlight
 
 Enter your Pi password if sudo prompts. Setup switches the backlight off for five seconds and restores its previous power setting. The brightness value stays unchanged. The Linux driver can report a successful change even when the panel stays lit.
 
-- If the light goes out completely and the picture returns, type `yes`. This installs and enables the timer. If it is already between 22:00 and 06:00, the screen will go dark again.
+- If the light goes out completely and the picture returns, type `yes`. This installs and enables the timer. If it is already between 22:00 and 08:00, the screen will go dark again.
 - If the light stays on, press Enter to decline. Keep the output for diagnostics. No timer or permission changes are installed.
 - If the picture fails to return, use another Pi Connect Remote Shell to run `echo 0 | sudo tee /sys/class/backlight/10-0045/bl_power`.
 
